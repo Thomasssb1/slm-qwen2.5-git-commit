@@ -21,7 +21,7 @@ from botocore.stub import Stubber
 CUDA = Path(__file__).parents[1] / "experiments/cuda"
 with pytest.MonkeyPatch.context() as imports:
     imports.syspath_prepend(str(CUDA))
-    from vast_runner import RunError, storage
+    from cuda_runner import RunError, storage
 
 spec = importlib.util.spec_from_file_location("cuda_startup", CUDA / "startup.py")
 remote = importlib.util.module_from_spec(spec)

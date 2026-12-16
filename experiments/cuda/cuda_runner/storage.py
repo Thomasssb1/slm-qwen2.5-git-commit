@@ -1,7 +1,6 @@
 """Private sample and result transfer through the run's temporary S3 bucket."""
 
 import hashlib
-import json
 import shutil
 import tempfile
 import time
@@ -10,11 +9,9 @@ from pathlib import Path
 import boto3
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
-from startup import CHECKS
-from validation_data import save_predictions
 
 from . import RunError
-from .artifacts import validate_report, write_json
+from .artifacts import collect_result
 
 
 class Transfer:
@@ -71,24 +68,8 @@ class Transfer:
                     with tempfile.TemporaryFile(dir=directory) as payload:
                         shutil.copyfileobj(body, payload)
                         payload.seek(0)
-                        result = json.load(payload)
-                else:
-                    payload = body.read(2 * 1024 * 1024 + 1)
-                    if len(payload) > 2 * 1024 * 1024:
-                        raise RunError("The container returned an oversized result.")
-                    result = json.loads(payload)
-            if not isinstance(result, dict) or result.get("run_id") != run_id:
-                raise RunError("The container result does not belong to this run.")
-            write_json(directory / "result.json", result)
-            (directory / "smoke.log").write_text(str(result.get("log", "")), encoding="utf-8")
-            if result.get("outcome") != "passed":
-                raise RunError(f"The container smoke test failed; see {directory / 'smoke.log'}")
-            report = directory / CHECKS[check]["report"]
-            write_json(report, result.get("report"))
-            validated = validate_report(report, check=check)
-            if check == "validation":
-                return save_predictions(validated, directory, run_id=run_id)
-            return report
+                        return collect_result(payload, directory, run_id, check)
+                return collect_result(body, directory, run_id, check)
         raise RunError("The container did not return a result within the rental time limit.")
 
 

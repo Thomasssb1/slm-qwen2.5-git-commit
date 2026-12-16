@@ -1,4 +1,4 @@
-"""Support modules for the Vast CUDA smoke-test runner."""
+"""Run CUDA experiments on Vast and Colab."""
 
 
 class RunError(RuntimeError):

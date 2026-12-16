@@ -10,8 +10,8 @@ from statistics import fmean
 
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
+from cuda_runner.artifacts import validate_report, write_json
 from validation_data import PREDICTIONS_FILENAME, file_sha256, join_predictions
-from vast_runner.artifacts import validate_report, write_json
 
 LATENCY_SCOPE = (
     "CUDA-synchronized model.generate time, including the first call. Excludes tokenization, "

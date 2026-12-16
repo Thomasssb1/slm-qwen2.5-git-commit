@@ -101,7 +101,7 @@ def test_readiness_recovery_keeps_one_rental_and_price_and_report_checks(
         )
 
     if failure:
-        message = "hourly price limit" if failure == "price" else "container smoke test failed"
+        message = "hourly price limit" if failure == "price" else "remote check failed"
         with pytest.raises(runner.RunError, match=message):
             run()
     else:
