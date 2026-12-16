@@ -5,15 +5,10 @@ from __future__ import annotations
 import json
 import math
 import time
-from datetime import UTC, datetime
 from pathlib import Path
-from uuid import uuid4
-
-from startup import CHECKS
-from validation_data import INPUT_FILENAME, prepare_validation
 
 from . import RunError
-from .artifacts import RUNS_DIRECTORY, training_sample, write_json
+from .artifacts import RUNS_DIRECTORY, prepare_run, write_json
 from .commands import Commands
 from .image import publish
 from .storage import Transfer
@@ -30,35 +25,15 @@ def run_smoke(
     aws_region: str | None = None,
     check: str = "cuda",
     reviewed_validation: Path | None = None,
-    runs_directory: Path = RUNS_DIRECTORY,
+    runs_directory: Path = RUNS_DIRECTORY / "vast",
     commands_type=Commands,
     transfer_type=Transfer,
 ) -> Path:
-    if check not in CHECKS:
-        raise ValueError("Choose the cuda, model, inference, or validation check.")
-    run_id = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid4().hex[:12]
-    directory = (runs_directory / run_id).resolve()
-    directory.mkdir(parents=True, mode=0o700)
+    directory, state, sample = prepare_run(
+        runs_directory, "terraform", check, dataset, reviewed_validation
+    )
+    run_id = state["run_id"]
     commands = commands_type(directory)
-    state = {
-        "backend": "terraform",
-        "run_id": run_id,
-        "label": "qwen-cuda-" + run_id,
-        "outcome": "preparing",
-        "cleanup": "not-needed",
-        "check": check,
-    }
-    write_json(directory / "run.json", state)
-    print(f"Run artifacts: {directory}", flush=True)
-
-    sample = None
-    if check == "cuda":
-        sample = directory / "train.parquet"
-        training_sample(dataset, sample)
-    elif check == "validation":
-        state["dataset"] = prepare_validation(dataset, directory, reviewed_validation)
-        sample = directory / INPUT_FILENAME
-        write_json(directory / "run.json", state)
     transfer = transfer_type(aws_region)
     commands.run(["terraform", "version"])
     commands.run(["docker", "info"])

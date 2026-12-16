@@ -5,7 +5,10 @@ from __future__ import annotations
 import json
 import math
 import re
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import BinaryIO
+from uuid import uuid4
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -18,12 +21,14 @@ from generation import (
     output_errors,
 )
 from model_spec import MODEL_ID, MODEL_REVISION, TRANSFORMERS_VERSION
+from startup import CHECKS
+from validation_data import INPUT_FILENAME, prepare_validation, save_predictions
 
 from . import RunError
 
 CUDA_DIRECTORY = Path(__file__).resolve().parents[1]
 PROJECT_DIRECTORY = CUDA_DIRECTORY.parents[1]
-RUNS_DIRECTORY = CUDA_DIRECTORY / "artifacts" / "vast"
+RUNS_DIRECTORY = CUDA_DIRECTORY / "artifacts"
 
 
 def write_json(path: Path, document: dict) -> None:
@@ -31,6 +36,73 @@ def write_json(path: Path, document: dict) -> None:
     temporary = path.with_suffix(".tmp")
     temporary.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
     temporary.replace(path)
+
+
+def prepare_run(
+    runs_directory: Path, backend: str, check: str, dataset: Path, reviewed: Path | None
+) -> tuple[Path, dict, Path | None]:
+    """Create a run and select the only dataset file allowed to leave the host."""
+    if check not in CHECKS:
+        raise ValueError("Choose the cuda, model, inference, or validation check.")
+    run_id = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid4().hex[:12]
+    directory = (runs_directory / run_id).resolve()
+    directory.mkdir(parents=True, mode=0o700)
+    state = {
+        "backend": backend,
+        "run_id": run_id,
+        "label": "qwen-cuda-" + run_id,
+        "outcome": "preparing",
+        "cleanup": "not-needed",
+        "check": check,
+    }
+    write_json(directory / "run.json", state)
+    print(f"Run artifacts: {directory}", flush=True)
+    sample = None
+    if check == "cuda":
+        sample = directory / CHECKS[check]["dataset"]
+        training_sample(dataset, sample)
+    elif check == "validation":
+        state["dataset"] = prepare_validation(dataset, directory, reviewed)
+        sample = directory / INPUT_FILENAME
+        write_json(directory / "run.json", state)
+    return directory, state, sample
+
+
+def read_state(directory: Path) -> dict:
+    """Only recover the session identified by this run's directory and label."""
+    state = json.loads((directory / "run.json").read_text(encoding="utf-8"))
+    if (
+        not isinstance(state, dict)
+        or not re.fullmatch(r"\d{8}T\d{6}Z-[a-f0-9]{12}", directory.name)
+        or state.get("run_id") != directory.name
+        or state.get("backend") not in ("terraform", "colab")
+        or state.get("label") != "qwen-cuda-" + directory.name
+    ):
+        raise RunError("This directory is not a CUDA runner state directory.")
+    return state
+
+
+def collect_result(body: BinaryIO, directory: Path, run_id: str, check: str) -> Path:
+    """Validate the remote result before joining predictions to private references."""
+    if check == "validation":
+        result = json.load(body)
+    else:
+        payload = body.read(2 * 1024 * 1024 + 1)
+        if len(payload) > 2 * 1024 * 1024:
+            raise RunError("The worker returned an oversized result.")
+        result = json.loads(payload)
+    if not isinstance(result, dict) or result.get("run_id") != run_id:
+        raise RunError("The worker result does not belong to this run.")
+    write_json(directory / "result.json", result)
+    (directory / "smoke.log").write_text(str(result.get("log", "")), encoding="utf-8")
+    if result.get("outcome") != "passed":
+        raise RunError(f"The remote check failed; see {directory / 'smoke.log'}")
+    report = directory / CHECKS[check]["report"]
+    write_json(report, result.get("report"))
+    validated = validate_report(report, check=check)
+    if check == "validation":
+        return save_predictions(validated, directory, run_id=run_id)
+    return report
 
 
 def training_sample(source: Path, destination: Path) -> None:

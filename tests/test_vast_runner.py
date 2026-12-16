@@ -25,12 +25,12 @@ runner = importlib.util.module_from_spec(SPEC)
 with pytest.MonkeyPatch.context() as imports:
     imports.syspath_prepend(str(RUNNER_PATH.parent))
     SPEC.loader.exec_module(runner)
+    from cuda_runner import RunError, artifacts
+    from cuda_runner import commands as command_tools
+    from cuda_runner import terraform as terraform_tools
+    from cuda_runner.image import publish
+    from cuda_runner.storage import Transfer
     from generation import SYSTEM_PROMPT
-    from vast_runner import RunError, artifacts
-    from vast_runner import commands as command_tools
-    from vast_runner import terraform as terraform_tools
-    from vast_runner.image import publish
-    from vast_runner.storage import Transfer
 
 
 @pytest.fixture(autouse=True)
@@ -558,7 +558,7 @@ def test_cleanup_failure_is_not_masked_by_status_write_failure(
     def cannot_save(*args):
         raise OSError("status file is unwritable")
 
-    monkeypatch.setattr(terraform_tools, "write_json", cannot_save)
+    monkeypatch.setattr(command_tools, "write_json", cannot_save)
     invoke, cloud = invoke_fake(tmp_path, training_file, "destroy")
     with pytest.raises(RunError, match="destroy failed"):
         invoke()

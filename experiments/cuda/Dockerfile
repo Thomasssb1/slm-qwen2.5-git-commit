@@ -18,8 +18,9 @@ RUN apt-get update \
     && python3.12 -m venv "$VIRTUAL_ENV" \
     && rm -rf /var/lib/apt/lists/*
 
+COPY requirements-torch.txt /tmp/requirements-torch.txt
 RUN python3.12 -m pip install --upgrade pip==25.1.1 \
-    && python3.12 -m pip install --index-url https://download.pytorch.org/whl/cu132 torch==2.12.1
+    && python3.12 -m pip install --requirement /tmp/requirements-torch.txt
 
 COPY requirements.txt /tmp/requirements.txt
 RUN python3.12 -m pip install --requirement /tmp/requirements.txt

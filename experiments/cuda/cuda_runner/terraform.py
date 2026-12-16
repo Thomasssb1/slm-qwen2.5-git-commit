@@ -4,13 +4,12 @@ from __future__ import annotations
 
 import json
 import re
-import sys
 import time
 from pathlib import Path
 
 from . import RunError
-from .artifacts import CUDA_DIRECTORY, write_json
-from .commands import CommandError, Commands
+from .artifacts import CUDA_DIRECTORY
+from .commands import CommandError, Commands, record_cleanup
 
 TERRAFORM_DIRECTORY = CUDA_DIRECTORY / "vast"
 POLL_RETRIES = 3
@@ -107,19 +106,10 @@ def apply_or_destroy(commands: Commands, operation: str, *, timeout: float, **op
             time.sleep(delay)
 
 
-def _save_cleanup_status(commands: Commands, state: dict, status: str) -> None:
-    state["cleanup"] = status
-    try:
-        write_json(commands.directory / "run.json", state)
-    except OSError as error:
-        print(f"Could not save cleanup status '{status}': {error}", file=sys.stderr)
-
-
 def cleanup(commands: Commands, state: dict) -> None:
     """Destroy tracked resources even when cleanup bookkeeping cannot be saved."""
-    _save_cleanup_status(commands, state, "pending")
     print("Destroying the rental and its temporary S3 bucket...", flush=True)
-    try:
+    with record_cleanup(commands.directory, state):
         apply_or_destroy(
             commands,
             "destroy",
@@ -134,30 +124,10 @@ def cleanup(commands: Commands, state: dict) -> None:
                 f"Check Vast for label {state['label']} and AWS S3 for bucket "
                 f"{state['label'].lower()} to find any untracked resources."
             )
-    except BaseException:
-        _save_cleanup_status(commands, state, "failed")
-        print(
-            "Cleanup was not confirmed; the rental may still be billing. Retry with:\n"
-            f'uv run python experiments/cuda/run.py --cleanup "{commands.directory}"',
-            file=sys.stderr,
-        )
-        raise
-    _save_cleanup_status(commands, state, "complete")
 
 
-def recover(directory: Path, *, commands_type=Commands) -> None:
-    """Validate a saved run and retry its Terraform teardown."""
-    directory = directory.resolve()
-    state = json.loads((directory / "run.json").read_text(encoding="utf-8"))
-    if (
-        not isinstance(state, dict)
-        or not isinstance(state.get("run_id"), str)
-        or not re.fullmatch(r"\d{8}T\d{6}Z-[a-f0-9]{12}", state["run_id"])
-        or state["run_id"] != directory.name
-        or state.get("backend") != "terraform"
-        or state.get("label") != "qwen-cuda-" + state["run_id"]
-    ):
-        raise RunError("This directory is not a CUDA runner state directory.")
+def recover(directory: Path, state: dict, *, commands_type=Commands) -> None:
+    """Retry Terraform teardown for a validated run."""
     infrastructure = directory / "terraform"
     if not all(
         (infrastructure / name).is_file() for name in ("run.auto.tfvars.json", "terraform.tfstate")

@@ -52,6 +52,15 @@ def run_judging(notebook, directory, grader, *, limit=None):
     return notebook.summary
 
 
+def test_judge_can_select_a_colab_run_by_id(judge):
+    judge.PROVIDER = "colab"
+    judge.RUN_ID = "example"
+    execute_cell(judge, "judge-config")
+    assert (
+        judge.run_directory == judge.project_directory / "experiments/cuda/artifacts/colab/example"
+    )
+
+
 def review_interactively(notebook, directory):
     notebook.run_directory = directory
     execute_cell(notebook, "judge-human-review")
