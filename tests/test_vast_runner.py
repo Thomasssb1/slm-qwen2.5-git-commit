@@ -166,7 +166,8 @@ class FakeStorage:
         if self.failure == "upload":
             raise RunError("upload failed")
         self.cloud.setdefault("objects", {})[Key] = Body
-        self.cloud["uploaded"] = pq.read_table(io.BytesIO(Body)).to_pylist()
+        if Key != "links.json":
+            self.cloud["uploaded"] = pq.read_table(io.BytesIO(Body)).to_pylist()
 
     def generate_presigned_url(self, operation, *, Params, ExpiresIn):
         return f"https://example.invalid/{Params['Key']}?operation={operation}&expires={ExpiresIn}"
@@ -236,6 +237,8 @@ class FakeTools:
                     report = valid_model_report() if check == "model" else valid_report()
                     if check == "inference":
                         report = valid_inference_report()
+                    if check == "judge":
+                        report = self.cloud["judge"](self.directory)
                     if check == "validation":
                         inputs = self.directory / "validation-input.parquet"
                         rows = pq.read_table(inputs).to_pylist()
@@ -298,7 +301,7 @@ class FakeTools:
         return subprocess.CompletedProcess(arguments, 0, output, "")
 
 
-def invoke_fake(tmp_path, training_file, failure=None, *, check="cuda"):
+def invoke_fake(tmp_path, training_file, failure=None, *, check="cuda", judge_model=None):
     cloud = {"resources": set(), "tracked": set(), "rentals": 0, "uploaded": []}
 
     def invoke():
@@ -311,6 +314,7 @@ def invoke_fake(tmp_path, training_file, failure=None, *, check="cuda"):
             commands_type=lambda directory: FakeTools(directory, cloud, failure),
             transfer_type=lambda region: fake_transfer(cloud, failure),
             check=check,
+            judge_model=judge_model,
         )
 
     return invoke, cloud
@@ -345,7 +349,7 @@ def test_model_check_needs_no_dataset_collects_model_evidence_and_cleans_up(tmp_
 
 def test_unknown_check_fails_before_creating_run_artifacts(tmp_path):
     invoke, cloud = invoke_fake(tmp_path, tmp_path / "missing", check="unknown")
-    with pytest.raises(ValueError, match="cuda, model, inference, or validation"):
+    with pytest.raises(ValueError, match="Choose a check"):
         invoke()
     assert not (tmp_path / "runs").exists()
     assert cloud["rentals"] == 0
@@ -426,6 +430,19 @@ def test_inference_report_requires_all_cases_and_repeatable_output(tmp_path, cha
 
 def saved_run(tmp_path):
     return json.loads(next((tmp_path / "runs").glob("*/run.json")).read_text())
+
+
+def test_vast_offer_limits_persisted_and_validated(tmp_path, training_file, monkeypatch):
+    limits = {"gpu_ram_mb": 75000, "disk_gb": 105, "max_usd_per_gb": 0.004}
+    monkeypatch.setenv("TF_VAR_offer_limits", json.dumps(limits))
+    launch, _ = invoke_fake(tmp_path, training_file)
+    d = launch().parent
+    assert json.loads((d / "terraform/run.auto.tfvars.json").read_text())["offer_limits"] == limits
+    monkeypatch.setenv("TF_VAR_offer_limits", "null")
+    launch, cloud = invoke_fake(tmp_path / "bad", training_file)
+    with pytest.raises(ValueError, match="JSON object"):
+        launch()
+    assert not cloud["rentals"]
 
 
 def test_success_retains_report_and_log_and_destroys_container_bucket_and_objects(

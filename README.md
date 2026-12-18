@@ -60,11 +60,13 @@ The GPU kernel and its model cache are review-only local tooling; neither is par
 
 Use [the CUDA runner](experiments/cuda/README.md) to check the GPU, load Qwen, or generate synthetic and validation predictions on Vast or Google Colab. Vast remains the default. See [Colab setup](experiments/cuda/README.md#set-up-colab) for sign-in instructions.
 
-## Judge validation predictions
+## Evaluate validation predictions
 
-After a [validation run](experiments/cuda/README.md#run-the-validation-split), open `notebooks/judge_predictions.ipynb` in the existing **Qwen Commit Review (ROCm)** kernel. Set `PROVIDER` and `RUN_ID` to judge every approved validation reference with a pinned local [Qwen3-4B-Instruct-2507](https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507) model, then review its proposals against the diffs.
+After a [validation run](experiments/cuda/README.md#run-the-validation-split), [evaluate saved predictions](experiments/cuda/README.md#evaluate-the-baseline) locally for formatting, latency and optional semantic similarity.
 
-See [local correctness evaluation](experiments/cuda/README.md#judge-correctness-locally) for usage and scoring details.
+On Windows, double-click [Review commits.cmd](Review%20commits.cmd) for [blind review](experiments/cuda/README.md#blind-review). Rate one subject at a time and close whenever you like. The [review notebook](notebooks/judge_predictions.ipynb) also supports detailed human review and a two-stage judge that reads the diff before seeing the proposed subject.
+
+Use Qwen3-4B locally on ROCm or [run a larger judge on Colab or Vast](experiments/cuda/README.md#run-a-judge-on-colab-or-vast). [Benchmark the judges](experiments/cuda/README.md#benchmark-judges) against reviewed examples. Use [blind A/B review](experiments/cuda/README.md#compare-two-runs) to compare two subject generators.
 
 ## Output contract
 

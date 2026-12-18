@@ -8,6 +8,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 
 CHECKS = {
@@ -28,6 +29,12 @@ CHECKS = {
         "report": "validation.json",
         "timeout": 1800,
         "dataset": "validation.parquet",
+    },
+    "judge": {
+        "script": "judging.py",
+        "report": "judge-worker.json",
+        "timeout": 3600,
+        "dataset": "judge-input.parquet",
     },
 }
 
@@ -75,17 +82,43 @@ def execute(
     return result
 
 
+def refresh_links(config: dict) -> None:
+    if not config.get("refresh_url"):
+        return
+    try:
+        with urllib.request.urlopen(config["refresh_url"], timeout=10) as resp:
+            links = json.loads(resp.read(65536))
+        keys = ("refresh_url", "result_url")
+        ok = isinstance(links, dict) and all(
+            isinstance(links.get(k), str)
+            and links[k].partition("?")[0] == config[k].partition("?")[0]
+            for k in keys
+        )
+        if ok:
+            config.update({k: links[k] for k in keys})
+    except (OSError, ValueError):
+        print("Could not refresh result links.", flush=True)
+
+
 def main(run_config: dict) -> int:
     deadline = time.monotonic() + run_config["hold_seconds"]
-    result = execute(run_config)
-    request = urllib.request.Request(
-        run_config["result_url"],
-        data=json.dumps(result).encode(),
-        headers={"Content-Type": "application/json"},
-        method="PUT",
-    )
+    if run_config.get("refresh_url"):
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            work = pool.submit(execute, run_config.copy())
+            while not wait([work], timeout=30).done:
+                refresh_links(run_config)
+            result = work.result()
+    else:
+        result = execute(run_config)
     uploaded = False
     for attempt in range(3):
+        refresh_links(run_config)
+        request = urllib.request.Request(
+            run_config["result_url"],
+            data=json.dumps(result).encode(),
+            headers={"Content-Type": "application/json"},
+            method="PUT",
+        )
         try:
             with urllib.request.urlopen(request, timeout=30):
                 uploaded = True

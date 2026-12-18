@@ -64,6 +64,14 @@ def cleanup(directory: Path, state: dict, *, commands_type=Commands) -> None:
                 [*CLI, "stop", "-s", label], best_effort_log=True, filter_output=_redact_urls
             )
         except CommandError as error:
+            # A failed allocation may never have created a local session. The
+            # name alone can't rule out an orphaned server-side assignment.
+            if f"Session '{label}' not found." in error.output:
+                sessions = commands.run(
+                    [*CLI, "sessions"], best_effort_log=True, filter_output=_redact_urls
+                )
+                if "[colab] No active sessions found on server." in sessions.stdout.splitlines():
+                    return
             raise RunError(
                 f"Could not confirm termination of {label}. Check Colab's active sessions. {error}"
             ) from error
@@ -77,11 +85,14 @@ def run_colab(
     timeout_minutes: float,
     check: str = "cuda",
     reviewed_validation: Path | None = None,
+    judge_model: str | None = None,
+    high_mem: bool = False,
+    reuse_analysis: Path | None = None,
     runs_directory: Path = RUNS_DIRECTORY / "colab",
     commands_type=Commands,
 ) -> Path:
     directory, state, sample = prepare_run(
-        runs_directory, "colab", check, dataset, reviewed_validation
+        runs_directory, "colab", check, dataset, reviewed_validation, judge_model, reuse_analysis
     )
     commands = commands_type(directory)
     label = state["label"]
@@ -100,11 +111,12 @@ def run_colab(
             raise RunError(f"Check Colab sign-in with '{SIGN_IN_COMMAND}'. {error}") from error
 
         for gpu in gpu_names:
-            state.update(outcome="running", cleanup="pending", gpu=gpu)
+            state.update(outcome="running", cleanup="pending", gpu=gpu, high_mem=high_mem)
             write_json(directory / "run.json", state)
             print(f"Requesting a Colab {gpu} session...", flush=True)
             try:
-                call("new", "-s", label, f"--gpu={gpu}")
+                shape = ["--high-mem"] if high_mem else []
+                call("new", "-s", label, f"--gpu={gpu}", *shape)
             except CommandError as error:
                 # Only a definitive refusal is safe to retry. Timeouts can leave a live VM.
                 if "unsupported value" in error.output:

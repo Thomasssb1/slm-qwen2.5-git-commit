@@ -10,7 +10,9 @@ from pathlib import Path
 from model_spec import MODEL_ID, MODEL_REVISION
 
 
-def load_model() -> tuple:
+def load_model(
+    model_id: str = MODEL_ID, revision: str = MODEL_REVISION, *, multimodal: bool = False
+) -> tuple:
     """Return the loaded model, tokenizer, and evidence so inference can reuse them."""
     import torch
     import transformers
@@ -21,16 +23,19 @@ def load_model() -> tuple:
     device = torch.cuda.current_device()
     torch.cuda.reset_peak_memory_stats(device)
     started = time.monotonic()
-    print(f"Loading {MODEL_ID} at revision {MODEL_REVISION}...", flush=True)
-    tokenizer = AutoTokenizer.from_pretrained(
-        MODEL_ID, revision=MODEL_REVISION, trust_remote_code=False
-    )
+    print(f"Loading {model_id} at revision {revision}...", flush=True)
+    tokenizer = AutoTokenizer.from_pretrained(model_id, revision=revision, trust_remote_code=False)
     tokens = tokenizer.encode("Load the model.", add_special_tokens=False)
     if not tokens:
         raise RuntimeError("The tokenizer did not produce any tokens.")
-    model, loading = AutoModelForCausalLM.from_pretrained(
-        MODEL_ID,
-        revision=MODEL_REVISION,
+    loader = AutoModelForCausalLM
+    if multimodal:
+        from transformers import AutoModelForImageTextToText
+
+        loader = AutoModelForImageTextToText
+    model, loading = loader.from_pretrained(
+        model_id,
+        revision=revision,
         dtype=torch.bfloat16,
         use_safetensors=True,
         trust_remote_code=False,
@@ -55,8 +60,8 @@ def load_model() -> tuple:
         raise RuntimeError("All model parameters must use BF16.")
     torch.cuda.synchronize(device)
     diagnostic.update(
-        model_id=MODEL_ID,
-        model_revision=MODEL_REVISION,
+        model_id=model_id,
+        model_revision=revision,
         model_class=type(model).__name__,
         parameter_count=parameter_count,
         cuda_parameter_count=cuda_parameter_count,

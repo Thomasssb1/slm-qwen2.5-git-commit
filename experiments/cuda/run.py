@@ -15,6 +15,7 @@ from cuda_runner.storage import STORAGE_ERRORS
 from cuda_runner.terraform import recover
 from cuda_runner.vast import run_smoke
 from dotenv import load_dotenv
+from judging import MODEL_CLASSES, MODELS
 from startup import CHECKS
 
 DEFAULT_GPU_NAMES = {"vast": ["RTX 3090", "RTX PRO 4000"], "colab": ["L4"]}
@@ -32,13 +33,16 @@ def main(argv: list[str] | None = None) -> int:
         "--check",
         choices=tuple(CHECKS),
         default="cuda",
-        help="Check CUDA, load Qwen, or generate subjects for synthetic/validation diffs.",
+        help="Check CUDA, load Qwen, generate subjects or judge saved predictions.",
     )
     parser.add_argument(
         "--dataset",
         type=Path,
         help="Prepared Parquet input; defaults to validation.parquet for validation, else train.parquet.",
     )
+    parser.add_argument("--validation-run", type=Path, help="Validation run dir for --check judge.")
+    parser.add_argument("--reuse-analysis", type=Path, help="Colab judge JSON to reuse stage 1.")
+    parser.add_argument("--judge-model", choices=tuple(MODELS), help="Pinned judge (default 8b).")
     parser.add_argument(
         "--reviewed-validation",
         type=Path,
@@ -57,6 +61,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--max-hourly-units", type=float, help="Colab account compute units/hour limit (default 3)."
     )
+    parser.add_argument("--high-mem", action="store_true", help="Request a high-RAM host on Colab.")
     parser.add_argument("--timeout-minutes", type=float, default=60)
     parser.add_argument(
         "--image-repository",
@@ -103,6 +108,8 @@ def dispatch(parser: argparse.ArgumentParser, arguments: argparse.Namespace) -> 
     else:
         if arguments.max_hourly_units is not None:
             parser.error("--max-hourly-units requires --provider colab.")
+        if arguments.high_mem:
+            parser.error("--high-mem requires --provider colab.")
         limit = arguments.max_hourly_price if arguments.max_hourly_price is not None else 0.50
         if not 0 < limit <= 10:
             parser.error("Use a positive hourly limit <= $10.")
@@ -110,10 +117,24 @@ def dispatch(parser: argparse.ArgumentParser, arguments: argparse.Namespace) -> 
         parser.error("Use a positive time limit <= 120 minutes.")
     if arguments.reviewed_validation is not None and arguments.check != "validation":
         parser.error("Use --reviewed-validation only with --check validation.")
-    dataset = arguments.dataset or (
-        PROJECT_DIRECTORY
-        / "notebooks/prepared"
-        / CHECKS[arguments.check].get("dataset", CHECKS["cuda"]["dataset"])
+    if arguments.reuse_analysis is not None and (arguments.check != "judge" or provider != "colab"):
+        parser.error("--reuse-analysis requires --provider colab --check judge.")
+    if arguments.check == "judge":
+        if not arguments.validation_run or arguments.dataset is not None:
+            parser.error("Use --validation-run instead of --dataset with --check judge.")
+        big = {"14b", "14b-thinking", *MODEL_CLASSES}
+        if arguments.judge_model in big and not arguments.gpu_names:
+            parser.error("Choose an explicit --gpu with enough memory for this judge.")
+    elif arguments.validation_run is not None or arguments.judge_model is not None:
+        parser.error("--validation-run and --judge-model require --check judge.")
+    dataset = (
+        arguments.validation_run
+        or arguments.dataset
+        or (
+            PROJECT_DIRECTORY
+            / "notebooks/prepared"
+            / CHECKS[arguments.check].get("dataset", CHECKS["cuda"]["dataset"])
+        )
     )
     gpu_names = arguments.gpu_names or DEFAULT_GPU_NAMES[provider]
     if any(not name.strip() for name in gpu_names):
@@ -137,8 +158,15 @@ def dispatch(parser: argparse.ArgumentParser, arguments: argparse.Namespace) -> 
         check=arguments.check,
         reviewed_validation=arguments.reviewed_validation,
     )
+    if arguments.check == "judge":
+        options["judge_model"] = arguments.judge_model or "8b"
     if provider == "colab":
-        report = colab.run_colab(**options, max_hourly_units=limit)
+        report = colab.run_colab(
+            **options,
+            max_hourly_units=limit,
+            high_mem=arguments.high_mem,
+            reuse_analysis=arguments.reuse_analysis,
+        )
     else:
         report = run_smoke(
             **options,
