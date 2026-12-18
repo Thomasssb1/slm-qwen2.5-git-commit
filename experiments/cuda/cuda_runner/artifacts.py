@@ -20,9 +20,18 @@ from generation import (
     SYSTEM_PROMPT,
     output_errors,
 )
+from judging import (
+    MODEL_CLASSES,
+    MODELS,
+    generation_settings,
+    new_judgments,
+    protocol,
+    reusable_analyses,
+    validate_judgments,
+)
 from model_spec import MODEL_ID, MODEL_REVISION, TRANSFORMERS_VERSION
 from startup import CHECKS
-from validation_data import INPUT_FILENAME, prepare_validation, save_predictions
+from validation_data import INPUT_FILENAME, file_sha256, prepare_validation, save_predictions
 
 from . import RunError
 
@@ -39,11 +48,17 @@ def write_json(path: Path, document: dict) -> None:
 
 
 def prepare_run(
-    runs_directory: Path, backend: str, check: str, dataset: Path, reviewed: Path | None
+    runs_directory: Path,
+    backend: str,
+    check: str,
+    dataset: Path,
+    reviewed: Path | None,
+    judge_model: str | None = None,
+    reuse_analysis: Path | None = None,
 ) -> tuple[Path, dict, Path | None]:
     """Create a run and select the only dataset file allowed to leave the host."""
     if check not in CHECKS:
-        raise ValueError("Choose the cuda, model, inference, or validation check.")
+        raise ValueError(f"Choose a check from {', '.join(CHECKS)}.")
     run_id = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid4().hex[:12]
     directory = (runs_directory / run_id).resolve()
     directory.mkdir(parents=True, mode=0o700)
@@ -65,6 +80,29 @@ def prepare_run(
         state["dataset"] = prepare_validation(dataset, directory, reviewed)
         sample = directory / INPUT_FILENAME
         write_json(directory / "run.json", state)
+    elif check == "judge":
+        from evaluate import approved_predictions
+
+        if judge_model not in MODELS:
+            raise ValueError("Choose a pinned judge model.")
+        approved, digest = approved_predictions(dataset)
+        sample = directory / CHECKS[check]["dataset"]
+        table = pa.table(
+            {key: [row[key] for row in approved] for key in ("id", "diff", "raw_output")}
+        )
+        if reuse_analysis is not None:
+            analyses, state["analysis_source"] = reusable_analyses(
+                reuse_analysis, approved, digest, judge_model
+            )
+            table = table.append_column("analysis", pa.array(analyses))
+        table = table.replace_schema_metadata({b"judge_model": judge_model.encode()})
+        pq.write_table(table, sample, compression="zstd")
+        state["dataset"] = {
+            "judge_model": judge_model,
+            "predictions_sha256": digest,
+            "input_sha256": file_sha256(sample),
+        }
+        write_json(directory / "run.json", state)
     return directory, state, sample
 
 
@@ -84,7 +122,7 @@ def read_state(directory: Path) -> dict:
 
 def collect_result(body: BinaryIO, directory: Path, run_id: str, check: str) -> Path:
     """Validate the remote result before joining predictions to private references."""
-    if check == "validation":
+    if check in {"validation", "judge"}:
         result = json.load(body)
     else:
         payload = body.read(2 * 1024 * 1024 + 1)
@@ -102,7 +140,55 @@ def collect_result(body: BinaryIO, directory: Path, run_id: str, check: str) -> 
     validated = validate_report(report, check=check)
     if check == "validation":
         return save_predictions(validated, directory, run_id=run_id)
+    if check == "judge":
+        return collect_judgments(directory, validated)
     return report
+
+
+def collect_judgments(directory: Path, report: dict) -> Path:
+    """Bind the worker's raw evidence to the original private prediction artifact locally."""
+    sample = directory / CHECKS["judge"]["dataset"]
+    state = read_state(directory)
+    source = state["dataset"]
+    size = source["judge_model"]
+    contract = report.get("contract")
+    if (
+        report.get("input_sha256") != source["input_sha256"]
+        or file_sha256(sample) != source["input_sha256"]
+        or not isinstance(contract, dict)
+        or not isinstance(report.get("results"), list)
+        or any(not isinstance(row, dict) for row in report["results"])
+        or not isinstance(contract.get("generation_config"), dict)
+        or any(
+            contract["generation_config"].get(k) != v for k, v in generation_settings(size).items()
+        )
+        or any(contract.get(key) != value for key, value in protocol(size).items())
+        or contract.get("enable_thinking", False) != protocol(size).get("enable_thinking", False)
+        or contract.get("model_id") != report["model_id"]
+        or contract.get("model_revision") != report["model_revision"]
+        or contract.get("transformers") != report["transformers_version"]
+        or contract.get("dtype") != report["parameter_dtype"]
+        or contract.get("gpu") != report["cuda_device_name"]
+        or contract.get("torch") != report["torch_version"]
+        or not re.fullmatch(r"[a-f0-9]{64}", str(contract.get("chat_template_sha256")))
+    ):
+        raise RunError("Judge inputs, model or protocol differ from the requested run.")
+    rows = pq.read_table(sample, columns=["id"]).to_pylist()
+    digest = source["predictions_sha256"]
+    if "analysis_source" in state:
+        analyses = pq.read_table(sample, columns=["analysis"])["analysis"].to_pylist()
+        if [r.get("analysis") for r in report["results"]] != [json.loads(a) for a in analyses]:
+            raise RunError("Returned analysis differs from the selected first pass.")
+        contract = contract | {"analysis_source": state["analysis_source"]}
+    document = new_judgments(rows, digest, contract)
+    document["results"] = report["results"]
+    try:
+        validate_judgments(document, rows, digest, complete=True)
+    except (KeyError, AttributeError, TypeError, ValueError) as error:
+        raise RunError("Invalid or incomplete judge results.") from error
+    path = directory / "two-stage-judge.json"
+    write_json(path, document)
+    return path
 
 
 def training_sample(source: Path, destination: Path) -> None:
@@ -135,12 +221,17 @@ def validate_report(path: Path, *, check: str = "cuda") -> dict:
             and str(report["torch_version"]).split("+")[0] == "2.12.1"
             and math.isclose(float(report["cuda_tensor_checksum"]), expected_checksum, rel_tol=1e-6)
         )
-        if check in {"model", "inference", "validation"}:
+        if check in {"model", "inference", "validation", "judge"}:
+            model_id, revision, model_class = MODEL_ID, MODEL_REVISION, "Qwen2ForCausalLM"
+            if check == "judge":
+                size = read_state(path.parent)["dataset"]["judge_model"]
+                model_id, revision = MODELS[size]
+                model_class = MODEL_CLASSES.get(size, "Qwen3ForCausalLM")
             valid = (
                 valid
-                and report["model_id"] == MODEL_ID
-                and report["model_revision"] == MODEL_REVISION
-                and report["model_class"] == "Qwen2ForCausalLM"
+                and report["model_id"] == model_id
+                and report["model_revision"] == revision
+                and report["model_class"] == model_class
                 and report["parameter_count"] > 0
                 and report["cuda_parameter_count"] == report["parameter_count"]
                 and report["parameter_dtype"] == "bfloat16"

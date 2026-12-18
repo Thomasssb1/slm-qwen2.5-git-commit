@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import time
 from pathlib import Path
 
@@ -25,12 +26,18 @@ def run_smoke(
     aws_region: str | None = None,
     check: str = "cuda",
     reviewed_validation: Path | None = None,
+    judge_model: str | None = None,
     runs_directory: Path = RUNS_DIRECTORY / "vast",
     commands_type=Commands,
     transfer_type=Transfer,
 ) -> Path:
+    # Windows uppercases environment keys in Python, but Terraform variable names
+    # are case-sensitive. Persist the JSON limits with the other rental inputs.
+    offer_limits = json.loads(os.environ.get("TF_VAR_offer_limits", "{}"))
+    if not isinstance(offer_limits, dict):
+        raise ValueError("TF_VAR_offer_limits must be a JSON object.")
     directory, state, sample = prepare_run(
-        runs_directory, "terraform", check, dataset, reviewed_validation
+        runs_directory, "terraform", check, dataset, reviewed_validation, judge_model
     )
     run_id = state["run_id"]
     commands = commands_type(directory)
@@ -47,6 +54,7 @@ def run_smoke(
         "run_label": state["label"],
         "gpu_names": gpu_names,
         "max_hourly_price": max_hourly_price,
+        "offer_limits": offer_limits,
         "rental_seconds": timeout_minutes * 60,
         "aws_region": transfer.region,
         "image": image,
@@ -78,7 +86,7 @@ def run_smoke(
         state["bucket"] = bucket
         write_json(directory / "run.json", state)
         variables["run_config"] = transfer.prepare(
-            bucket, sample, run_id, math.ceil(timeout_minutes * 60) + 300
+            bucket, sample, run_id, math.ceil(timeout_minutes * 60) + 300, check=check
         )
         variables["run_config"]["check"] = check
         variables["launch"] = True

@@ -46,9 +46,12 @@ class Colab:
         if command == "usage":
             output = f"Current balance: 200.00 compute units\nUsage rate: {self.rate}/hr\nActive assignments: {len(self.active)}\n"
         elif command == "sessions":
-            output = "\n".join(
-                f"[{name}] endpoint | Hardware: {gpu} | Shape: Standard | Variant: GPU"
-                for name, gpu in self.active.items()
+            output = (
+                "\n".join(
+                    f"[{name}] endpoint | Hardware: {gpu} | Shape: Standard | Variant: GPU"
+                    for name, gpu in self.active.items()
+                )
+                or "[colab] No active sessions found on server."
             )
         else:
             flag, label, *args = args
@@ -56,9 +59,12 @@ class Colab:
             if command == "new":
                 gpu = args[0].removeprefix("--gpu=")
                 self.attempts.append(gpu)
+                self.high_mem = "--high-mem" in args
                 assert json.loads((directory / "run.json").read_text())["cleanup"] == "pending"
                 if gpu == "invalid":
                     raise command_tools.CommandError("invalid GPU", "unsupported value")
+                if self.failure == "unavailable":
+                    raise command_tools.CommandError("unavailable", "Backend returned HTTP 503")
                 if gpu == "H100":
                     raise command_tools.CommandError("refused", "Backend rejected accelerator")
                 self.active[label] = "T4" if self.failure == "wrong-gpu" else gpu.upper()
@@ -67,6 +73,10 @@ class Colab:
                         "new timed out", "Allocation request timed out"
                     )
             elif command == "stop":
+                if label not in self.active:
+                    raise command_tools.CommandError(
+                        "missing", f"[colab] Session '{label}' not found."
+                    )
                 if self.failure == "stop":
                     raise command_tools.CommandError("failed to stop", "")
                 del self.active[label]
@@ -87,6 +97,8 @@ class Colab:
                 if check == "validation":
                     inputs = pq.read_table(io.BytesIO(self.upload[config["sample"]]))
                     report = report_for(directory, inputs.to_pylist())
+                elif check == "judge":
+                    report = self.judge(directory, "NVIDIA " + self.active[label])
                 else:
                     report = {
                         "cuda": valid_report,
@@ -258,10 +270,32 @@ def test_unverified_or_excessive_colab_rate_stops_before_upload(cloud, rate):
     assert not cloud.upload and cloud.active == {"unrelated": "T4"}
 
 
+def test_colab_high_ram_still_enforces_rate_before_upload(cloud, tmp_path):
+    cloud.rate = "16.00"
+    assert (
+        invoke("--check", "model", "--gpu", "A100", "--high-mem", "--max-hourly-units", "15") == 1
+    )
+    assert cloud.high_mem and saved_run(tmp_path)["high_mem"]
+    assert not cloud.upload and cloud.active == {"unrelated": "T4"}
+    with pytest.raises(SystemExit):
+        runner.main(["--provider", "vast", "--high-mem"])
+
+
 @pytest.mark.parametrize("gpu", ["invalid", "H100"])
 def test_definitive_allocation_rejection_does_not_leave_pending_cleanup(tmp_path, cloud, gpu):
     assert invoke("--check", "model", "--gpu", gpu) == 1
     assert saved_run(tmp_path)["cleanup"] == "not-needed"
+    assert not cloud.upload
+
+
+@pytest.mark.parametrize("orphan", [False, True])
+def test_missing_session_after_503_requires_confirmed_empty_server(tmp_path, cloud, orphan):
+    cloud.active = {"?": "A100"} if orphan else {}
+    cloud.failure = "unavailable"
+    assert invoke("--check", "model", "--gpu", "A100") == 1
+    state = saved_run(tmp_path)
+    assert state["outcome"] == "failed"
+    assert state["cleanup"] == ("failed" if orphan else "complete")
     assert not cloud.upload
 
 

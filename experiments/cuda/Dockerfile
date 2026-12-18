@@ -33,6 +33,7 @@ COPY startup.py /opt/qwen-commit/startup.py
 COPY model_load.py model_spec.py /opt/qwen-commit/
 COPY generation.py inference_smoke.py commit_subject_prompt.md /opt/qwen-commit/
 COPY validation_data.py validation_inference.py /opt/qwen-commit/
+COPY judging.py judge_inference.py review.py /opt/qwen-commit/
 USER experiment
 WORKDIR /workspace
 

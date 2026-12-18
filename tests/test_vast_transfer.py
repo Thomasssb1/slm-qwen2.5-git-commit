@@ -99,6 +99,34 @@ def test_model_transfer_only_signs_result_upload_without_sending_a_sample(transf
     assert run_config["run_id"] == "model-run"
 
 
+def test_judge_renews_upload_and_next_read_links_while_waiting(tmp_path, monkeypatch, transfer):
+    clock = Clock()
+    monkeypatch.setattr(storage, "time", clock)
+    issued = []
+
+    def upload(*, Bucket, Key, Body):
+        assert (Bucket, Key) == ("test-bucket", "links.json")
+        issued.append(json.loads(Body))
+
+    def missing(**kwargs):
+        raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
+
+    monkeypatch.setattr(transfer.client, "put_object", upload)
+    monkeypatch.setattr(transfer.client, "get_object", missing)
+    config = transfer.prepare("test-bucket", None, "run-id", 400, check="judge")
+    with pytest.raises(RunError, match="rental time limit"):
+        transfer.collect("test-bucket", tmp_path, "run-id", 100, check="judge")
+    assert len(issued) == 3
+    for name, path in (("refresh_url", "/links.json"), ("result_url", "/result.json")):
+        assert config[name] == issued[0][name]
+        assert all(urlparse(item[name]).path == path for item in issued)
+        assert [parse_qs(urlparse(item[name]).query)["X-Amz-Expires"][0] for item in issued] == [
+            "400",
+            "100",
+            "40",
+        ]
+
+
 def test_missing_result_polls_until_deadline(tmp_path, transfer, monkeypatch):
     clock = Clock()
     monkeypatch.setattr(storage, "time", clock)
@@ -159,6 +187,7 @@ def http_transfer():
             self.wfile.write(state["sample"])
 
         def do_PUT(self):
+            state["upload_path"] = self.path
             data = self.rfile.read(int(self.headers["Content-Length"]))
             if state["put_failures"]:
                 state["put_failures"] -= 1
@@ -182,6 +211,22 @@ def http_transfer():
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+@pytest.mark.parametrize("tamper", [None, "result_url", "refresh_url"])
+def test_worker_renews_signatures_without_redirecting_results(http_transfer, monkeypatch, tamper):
+    base = http_transfer["url"]
+    original = {"result_url": base + "/out?old", "refresh_url": base + "/links?old"}
+    new = {name: url.replace("old", "new") for name, url in original.items()}
+    if tamper:
+        new[tamper] = base + "/unrelated?new"
+    http_transfer["sample"] = json.dumps(new).encode()
+    config = original | {"hold_seconds": 0}
+    monkeypatch.setattr(remote, "execute", lambda cfg: {"outcome": "passed"})
+    assert remote.main(config) == 0
+    expected = original if tamper else new
+    assert config["refresh_url"] == expected["refresh_url"]
+    assert http_transfer["upload_path"] == expected["result_url"].removeprefix(base)
 
 
 @pytest.mark.parametrize(

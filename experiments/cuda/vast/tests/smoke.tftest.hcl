@@ -257,3 +257,43 @@ run "reject_validation_without_input" {
   }
   expect_failures = [var.run_config]
 }
+
+run "judge_with_input" {
+  command = plan
+  variables {
+    offer_limits = {
+      gpu_ram_mb     = 75000
+      disk_gb        = 105
+      max_usd_per_gb = 0.004
+    }
+    run_config = {
+      run_id        = "judge-test"
+      check         = "judge"
+      sample_sha256 = "input-checksum"
+      sample_url    = "https://example.invalid/judge-input.parquet"
+      result_url    = "https://example.invalid/result"
+      hold_seconds  = 3000
+    }
+  }
+  assert {
+    condition     = jsondecode(vastai_instance.smoke[0].args[1]).check == "judge" && jsondecode(vastai_instance.smoke[0].args[1]).sample_sha256 == var.run_config.sample_sha256
+    error_message = "Pass the approved validation evidence and its checksum to the judge."
+  }
+  assert {
+    condition     = vastai_instance.smoke[0].disk == 105 && vastai_instance.smoke[0].search_offer.disk_space.gte == 105 && vastai_instance.smoke[0].search_offer.allocated_storage == 105 && vastai_instance.smoke[0].search_offer.gpu_ram.gte == 75000 && vastai_instance.smoke[0].search_offer.inet_down_cost.lte == 0.004 && vastai_instance.smoke[0].search_offer.inet_up_cost.lte == 0.004
+    error_message = "Include large BF16 weights in the disk quote and apply both bandwidth price limits."
+  }
+}
+
+run "reject_judge_without_input" {
+  command = plan
+  variables {
+    run_config = {
+      run_id       = "bad-judge-test"
+      check        = "judge"
+      result_url   = "https://example.invalid/result"
+      hold_seconds = 3000
+    }
+  }
+  expect_failures = [var.run_config]
+}

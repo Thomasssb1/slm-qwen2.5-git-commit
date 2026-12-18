@@ -1,22 +1,27 @@
-"""Summarize formatting and latency for a saved validation run."""
+"""Evaluate saved predictions locally. Only --semantic loads an embedding model."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 from collections import Counter
 from pathlib import Path
-from statistics import fmean
+from statistics import fmean, median
 
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 from cuda_runner.artifacts import validate_report, write_json
+from review import QUEUE_FILENAME, blind_metrics, review_queue
 from validation_data import PREDICTIONS_FILENAME, file_sha256, join_predictions
 
 LATENCY_SCOPE = (
     "CUDA-synchronized model.generate time, including the first call. Excludes tokenization, "
     "model loading, provisioning, and transfer. Median/p95 use linear interpolation."
 )
+EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
+EMBEDDING_REVISION = "1110a243fdf4706b3f48f1d95db1a4f5529b4d41"
+SIMILARITY_FILENAME = "semantic-similarity.json"
 
 
 def metrics(rows: list[dict]) -> dict:
@@ -56,9 +61,87 @@ def load_predictions(directory: Path) -> tuple[dict, list[dict], dict]:
     return report, rows, metadata
 
 
-def evaluate(directory: Path) -> dict:
+def approved_rows(rows: list[dict]) -> list[dict]:
+    return sorted((row for row in rows if row["reference_reviewed"] is True), key=lambda r: r["id"])
+
+
+def approved_predictions(directory: Path) -> tuple[list[dict], str]:
+    _, rows, _ = load_predictions(directory)
+    selected = approved_rows(rows)
+    if not selected:
+        raise ValueError("This run has no approved validation references to judge.")
+    return selected, file_sha256(directory / PREDICTIONS_FILENAME)
+
+
+def reference_metrics(approved: list[dict]) -> dict:
+    """Compare untouched outputs to audited references, including format failures."""
+    # The separate ROCm notebook kernel only imports the validation helpers.
+    from rapidfuzz.distance import Levenshtein
+
+    distances = [
+        Levenshtein.distance(row["raw_output"], row["reference_subject"]) for row in approved
+    ]
+    exact = distances.count(0)
+    return {
+        "exact_matches": exact,
+        "exact_match_rate": exact / len(distances) if distances else None,
+        "mean_edit_distance": fmean(distances) if distances else None,
+    }
+
+
+def embed_subjects(approved: list[dict]) -> list[float]:
+    try:
+        from sentence_transformers import SentenceTransformer
+    except ImportError as error:
+        raise RuntimeError(
+            "Run with uv run --with sentence-transformers==6.3.0 for --semantic."
+        ) from error
+
+    model = SentenceTransformer(
+        EMBEDDING_MODEL, revision=EMBEDDING_REVISION, device="cpu", similarity_fn_name="cosine"
+    )
+    candidates = model.encode([row["raw_output"] for row in approved])
+    references = model.encode([row["reference_subject"] for row in approved])
+    return model.similarity_pairwise(candidates, references).tolist()
+
+
+def semantic_metrics(directory: Path, approved: list[dict], digest: str, *, compute: bool) -> dict:
+    if not approved:
+        raise ValueError("Semantic similarity requires approved validation references.")
+    path = directory / SIMILARITY_FILENAME
+    binding = {
+        "model": EMBEDDING_MODEL,
+        "revision": EMBEDDING_REVISION,
+        "predictions_sha256": digest,
+    }
+    ids = [row["id"] for row in approved]
+    if compute:
+        scores = dict(zip(ids, embed_subjects(approved), strict=True))
+    else:
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        scores = saved.pop("cosine_by_id", None)
+        if saved != binding or not isinstance(scores, dict) or set(scores) != set(ids):
+            raise ValueError("Saved similarities do not match this model and approved predictions.")
+    if any(
+        type(value) not in (int, float) or not math.isfinite(value) or abs(value) > 1.000001
+        for value in scores.values()
+    ):
+        raise ValueError("Invalid cosine similarity.")
+    if compute:
+        write_json(path, binding | {"cosine_by_id": scores})
+    return {
+        "model": EMBEDDING_MODEL,
+        "revision": EMBEDDING_REVISION,
+        "rows": len(scores),
+        "mean_cosine": fmean(scores.values()),
+        "median_cosine": median(scores.values()),
+    }
+
+
+def evaluate(directory: Path, *, prepare_review: bool = False, semantic: bool = False) -> dict:
     report, rows, metadata = load_predictions(directory)
     digest = file_sha256(directory / PREDICTIONS_FILENAME)
+    approved = approved_rows(rows)
     result = {
         "run_id": metadata["run_id"],
         "predictions_sha256": digest,
@@ -71,9 +154,16 @@ def evaluate(directory: Path) -> dict:
         "first_generation_seconds": rows[0]["generation_seconds"],
         "cohorts": {
             "all_validation": metrics(rows),
-            "approved_references": metrics([r for r in rows if r["reference_reviewed"] is True]),
+            "approved_references": metrics(approved) | reference_metrics(approved),
         },
     }
+    if prepare_review or (directory / QUEUE_FILENAME).exists():
+        queue = review_queue(directory, approved, digest)
+        result["blind_review"] = blind_metrics(approved, digest, queue)
+    if semantic or (directory / SIMILARITY_FILENAME).exists():
+        result["semantic_similarity"] = semantic_metrics(
+            directory, approved, digest, compute=semantic
+        )
     write_json(directory / "evaluation.json", result)
     return result
 
@@ -81,8 +171,16 @@ def evaluate(directory: Path) -> dict:
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run_directory", type=Path)
+    parser.add_argument(
+        "--prepare-review", action="store_true", help="Create or resume the blinded review queue."
+    )
+    parser.add_argument(
+        "--semantic",
+        action="store_true",
+        help="Score raw subjects against approved references with MiniLM on CPU.",
+    )
     args = parser.parse_args(argv)
-    evaluate(args.run_directory)
+    evaluate(args.run_directory, prepare_review=args.prepare_review, semantic=args.semantic)
     print(f"Evaluation saved to {args.run_directory / 'evaluation.json'}")
 
 

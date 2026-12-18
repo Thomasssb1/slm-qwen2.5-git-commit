@@ -1,3 +1,4 @@
 # These dependencies stay on the GPU worker, outside the project's uv environment.
 pyarrow==20.0.0
 transformers==5.22.2
+mistral-common[image]==1.13.1
