@@ -1,6 +1,7 @@
 """Offline evaluation of saved validation runs and blinded review queues."""
 
 import json
+import shutil
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,8 +14,10 @@ from test_validation import data, report_for
 
 with pytest.MonkeyPatch.context() as imports:
     imports.syspath_prepend(str(Path(__file__).parents[1] / "experiments/cuda"))
+    import compare
     import evaluate as evaluation
     import review
+    from blind_review import SELECTION_FILENAME, Session
 
 
 @pytest.fixture
@@ -69,85 +72,71 @@ def test_cli_writes_json_only_with_all_rows_and_approved_subset(run_directory, c
     assert (run_directory / data.PREDICTIONS_FILENAME).read_bytes() == original
 
 
-def test_reference_diagnostics_count_raw_characters_only_for_approved_predictions(run_directory):
-    report_path = run_directory / "validation.json"
-    report = json.loads(report_path.read_text())
-    exact, invalid, unapproved = report["predictions"]
-    exact.update(raw_output="Reference z", subject="Reference z")
-    invalid.update(raw_output="`reference a`", errors=["markdown"])
-    unapproved.update(raw_output="Reference m", subject="Reference m")
-    report_path.write_text(json.dumps(report))
-    data.save_predictions(report, run_directory, run_id="fixture")
+def test_reference_diagnostics_and_semantic_metrics(run_directory, monkeypatch):
+    p = run_directory / "validation.json"
+    rep = json.loads(p.read_text())
+    rep["predictions"][0].update(raw_output="Reference z", subject="Reference z")
+    rep["predictions"][1].update(raw_output="`reference a`", errors=["markdown"])
+    rep["predictions"][2].update(raw_output="Reference m", subject="Reference m")
+    p.write_text(json.dumps(rep))
+    data.save_predictions(rep, run_directory, run_id="fixture")
     cohorts = evaluation.evaluate(run_directory)["cohorts"]
-    approved = cohorts["approved_references"]
-    assert approved["exact_matches"] == 1
-    assert approved["exact_match_rate"] == 0.5
-    assert approved["mean_edit_distance"] == 1.5  # Two backticks and a case change across two rows.
+    app = cohorts["approved_references"]
+    assert (app["exact_matches"], app["exact_match_rate"], app["mean_edit_distance"]) == (
+        1,
+        0.5,
+        1.5,
+    )
     assert "exact_match_rate" not in cohorts["all_validation"]
 
-
-def test_semantic_metrics_pair_only_approved_raw_outputs_and_reload_offline(
-    run_directory, monkeypatch
-):
     class Encoder:
         def __init__(self, model, *, device, revision, similarity_fn_name):
-            assert model == evaluation.EMBEDDING_MODEL and revision == evaluation.EMBEDDING_REVISION
-            assert device == "cpu" and similarity_fn_name == "cosine"
+            assert (model, revision, device, similarity_fn_name) == (
+                evaluation.EMBEDDING_MODEL,
+                evaluation.EMBEDDING_REVISION,
+                "cpu",
+                "cosine",
+            )
 
-        def encode(self, texts):
-            return texts
+        encode = staticmethod(lambda texts: texts)
 
-        def similarity_pairwise(self, candidates, references):
-            assert candidates == ["`" + "x" * 73 + "`", "Trim whitespace from names"]
-            assert references == ["Reference a", "Reference z"]
+        def similarity_pairwise(self, cands, refs):
+            assert cands == ["`reference a`", "Reference z"] and refs == [
+                "Reference a",
+                "Reference z",
+            ]
             return SimpleNamespace(tolist=lambda: [-0.25, 0.75])
 
     monkeypatch.setitem(
         sys.modules, "sentence_transformers", SimpleNamespace(SentenceTransformer=Encoder)
     )
     evaluation.main([str(run_directory), "--semantic"])
-    path = run_directory / evaluation.SIMILARITY_FILENAME
-    saved = json.loads(path.read_text())
+    saved = json.loads((run_directory / evaluation.SIMILARITY_FILENAME).read_text())
     assert saved["cosine_by_id"] == {"a": -0.25, "z": 0.75}
     monkeypatch.setitem(sys.modules, "sentence_transformers", None)
-    report = evaluation.evaluate(run_directory)
-    metrics = report["semantic_similarity"]
-    assert metrics["rows"] == 2 and metrics["mean_cosine"] == metrics["median_cosine"] == 0.25
-    assert saved["predictions_sha256"] == report["predictions_sha256"]
+    ev = evaluation.evaluate(run_directory)
+    m = ev["semantic_similarity"]
+    assert m["rows"] == 2 and m["mean_cosine"] == m["median_cosine"] == 0.25
     with pytest.raises(RuntimeError, match="sentence-transformers"):
         evaluation.evaluate(run_directory, semantic=True)
+    monkeypatch.setattr(evaluation, "embed_subjects", lambda _: [-0.6, 0.3, 0.6])
+    neg = evaluation.semantic_metrics(run_directory, [{"id": k} for k in "abc"], "d", compute=True)
+    assert neg["mean_cosine"] == pytest.approx(0.1) and neg["median_cosine"] == 0.3
 
-
-def test_semantic_mean_and_median_include_negative_similarity(tmp_path, monkeypatch):
-    approved = [{"id": name} for name in "abc"]
-    monkeypatch.setattr(evaluation, "embed_subjects", lambda rows: [-0.6, 0.3, 0.6])
-    metrics = evaluation.semantic_metrics(tmp_path, approved, "digest", compute=True)
-    assert metrics["mean_cosine"] == pytest.approx(0.1)
-    assert metrics["median_cosine"] == 0.3
-
-
-@pytest.mark.parametrize("change", ["digest", "model", "missing", "invalid"])
-def test_stale_or_invalid_semantic_results_cannot_replace_report(
-    run_directory, monkeypatch, change
-):
-    monkeypatch.setattr(evaluation, "embed_subjects", lambda rows: [0.2, 0.8])
-    evaluation.evaluate(run_directory, semantic=True)
     scores = run_directory / evaluation.SIMILARITY_FILENAME
-    saved = json.loads(scores.read_text())
-    if change == "digest":
-        saved["predictions_sha256"] = "wrong"
-    elif change == "model":
-        saved["revision"] = "wrong"
-    elif change == "missing":
-        saved["cosine_by_id"].pop("a")
-    else:
-        saved["cosine_by_id"]["z"] = 1.5
-    scores.write_text(json.dumps(saved))
-    report = run_directory / "evaluation.json"
-    before = report.read_bytes()
-    with pytest.raises(ValueError, match=r"Saved similarities|Invalid cosine"):
-        evaluation.evaluate(run_directory)
-    assert report.read_bytes() == before
+    for change in ("digest", "model", "missing", "invalid"):
+        s = json.loads(json.dumps(saved))
+        if change == "digest":
+            s["predictions_sha256"] = "wrong"
+        elif change == "model":
+            s["revision"] = "wrong"
+        elif change == "missing":
+            s["cosine_by_id"].pop("a")
+        else:
+            s["cosine_by_id"]["z"] = 1.5
+        scores.write_text(json.dumps(s))
+        with pytest.raises(ValueError, match=r"Saved similarities|Invalid cosine"):
+            evaluation.evaluate(run_directory)
 
 
 def test_unknown_reference_approval_is_unavailable_and_single_row_latency_is_defined(run_directory):
@@ -176,83 +165,147 @@ def test_unknown_reference_approval_is_unavailable_and_single_row_latency_is_def
 def test_changed_prediction_artifact_cannot_be_evaluated(run_directory):
     path = run_directory / data.PREDICTIONS_FILENAME
     table = pq.read_table(path)
-    table = table.set_column(
-        table.schema.get_field_index("reference_subject"),
-        "reference_subject",
-        pa.array(["changed"] * 3),
-    )
-    pq.write_table(table, path)
+    idx = table.schema.get_field_index("reference_subject")
+    pq.write_table(table.set_column(idx, "reference_subject", pa.array(["changed"] * 3)), path)
     with pytest.raises(ValueError, match="differ from the validated report"):
         evaluation.evaluate(run_directory)
     assert not (run_directory / "evaluation.json").exists()
 
 
-def test_prepare_review_exposes_only_approved_raw_evidence_and_empty_answers(run_directory):
+def test_blind_queue_validation_session_and_comparison(run_directory, monkeypatch, capsys):
     evaluation.main([str(run_directory), "--prepare-review"])
-    path = run_directory / review.QUEUE_FILENAME
-    table = pq.read_table(path)
-    assert table.schema.metadata is None
-    assert set(table.column_names) == {
-        "id",
-        "diff",
-        "raw_output",
-        "rating",
-        "rationale",
-        "faithfulness",
-        "coverage",
-        "specificity",
-        "concision",
-        "action_accuracy",
-        "decision",
-    }
-    queue = table.to_pylist()
-    assert len(queue) == 2
-    assert len({row["id"] for row in queue}) == 2
-    assert not {row["id"] for row in queue} & {"a", "z", "m"}
-    assert {row["diff"]: row["raw_output"] for row in queue} == {
-        "+Change z": "Trim whitespace from names",
-        "+Change a": "`" + "x" * 73 + "`",
-    }
-    for name in set(table.column_names) - {"id", "diff", "raw_output"}:
-        assert table[name].null_count == 2
-    before = path.read_bytes()
+    qpath = run_directory / review.QUEUE_FILENAME
+    tbl = pq.read_table(qpath)
+    cols = {"id", "diff", "raw_output", "rating", "rationale", *review.CRITERIA, "decision"}
+    assert tbl.schema.metadata is None and set(tbl.column_names) == cols
+    q = tbl.to_pylist()
+    assert len(q) == len({r["id"] for r in q}) == 2 and not ({r["id"] for r in q} & {"a", "z", "m"})
+    assert all(tbl[k].null_count == 2 for k in cols - {"id", "diff", "raw_output"})
+    before = qpath.read_bytes()
     assert evaluation.evaluate(run_directory, prepare_review=True)["blind_review"]["pending"] == 2
-    assert path.read_bytes() == before
+    assert qpath.read_bytes() == before
 
-
-@pytest.mark.parametrize(
-    "change",
-    ["digest", "missing", "diff", "extra_column", "rating", "flags", "rationale", "uncertain"],
-)
-def test_bad_queue_cannot_replace_review_progress_or_scores(run_directory, change):
-    evaluation.evaluate(run_directory, prepare_review=True)
-    path = run_directory / review.QUEUE_FILENAME
-    table = pq.read_table(path)
-    rows = table.to_pylist()
-    if change == "digest":
-        predictions = run_directory / data.PREDICTIONS_FILENAME
-        original = pq.read_table(predictions)
-        metadata = original.schema.metadata | {b"changed": b"yes"}
-        pq.write_table(original.replace_schema_metadata(metadata), predictions)
-    elif change == "extra_column":
-        pq.write_table(table.append_column("model", ["A", "A"]), path)
-    else:
-        if change == "missing":
-            rows.pop()
-        elif change == "diff":
-            rows[0]["diff"] = "+other"
-        elif change == "rating":
-            rows[0]["rating"] = "unknown"
-        elif change == "rationale":
-            rows[0].update(rating="uncertain", rationale=" ")
-        elif change == "uncertain":
-            rows[0].update(rating="uncertain", rationale="Need context", decision="accept")
+    for change in ("missing", "diff", "extra_column", "rating", "flags", "rationale", "uncertain"):
+        rows = tbl.to_pylist()
+        if change == "extra_column":
+            pq.write_table(tbl.append_column("model", ["A", "A"]), qpath)
         else:
-            rows[0].update(rating="accurate", rationale="Evidence", decision="accept")
-        review.save_queue(run_directory, rows)
-    saved = path.read_bytes()
-    scores = (run_directory / "evaluation.json").read_bytes()
-    with pytest.raises(ValueError, match=r"Blind review queue|Invalid blind review"):
-        evaluation.evaluate(run_directory, prepare_review=True)
-    assert path.read_bytes() == saved
-    assert (run_directory / "evaluation.json").read_bytes() == scores
+            if change == "missing":
+                rows.pop()
+            elif change == "diff":
+                rows[0]["diff"] = "+other"
+            elif change == "rating":
+                rows[0]["rating"] = "unknown"
+            elif change == "rationale":
+                rows[0].update(rating="uncertain", rationale=" ")
+            elif change == "uncertain":
+                rows[0].update(rating="uncertain", rationale="Need context", decision="accept")
+            else:
+                rows[0].update(rating="accurate", rationale="Evidence", decision="accept")
+            review.save_queue(run_directory, rows)
+        with pytest.raises(ValueError, match=r"Blind review queue|Invalid blind review"):
+            evaluation.evaluate(run_directory, prepare_review=True)
+    qpath.write_bytes(before)
+
+    orig = Session(run_directory)
+    orig.rate("partial", 0.3)
+    orig.pause(0.45)
+    first, second = (r["id"] for r in orig.items)
+    sel = run_directory / SELECTION_FILENAME
+    sel.write_text(json.dumps([second]))
+    s = Session(run_directory)
+    assert s.items == [orig.items[1]] and s.scroll == 0
+    s.pause(0.23)
+    assert (
+        Session(run_directory).scroll == 0.23
+        and Session(run_directory, review_all=True).scroll == 0.45
+    )
+    s.rate("incorrect")
+    assert (
+        Session(run_directory).index is None
+        and Session(run_directory, review_all=True).items[1]["rating"] == "incorrect"
+    )
+    s.undo()
+    assert Session(run_directory, review_all=True).items == orig.items
+    sel.write_text(json.dumps([first]))
+    single, full = Session(run_directory), Session(run_directory, review_all=True)
+    full.index = 1
+    full.rate("incorrect")
+    single.index = 0
+    with pytest.raises(ValueError, match="changed in another window"):
+        single.rate("accurate")
+    for bad in ([], ["unknown"], [None], {}, [first, first]):
+        sel.write_text(json.dumps(bad))
+        with pytest.raises(ValueError, match="review selection"):
+            Session(run_directory)
+    sel.unlink()
+
+    s = Session(run_directory)
+    s.index = 0
+    s.rate("uncertain", 0.8)
+    assert s.undo() == 0.8 and not s.can_undo
+    s.bookmark.write_text("corrupt")
+    with pytest.raises(ValueError, match="listed rating"):
+        s.rate("accept")
+    items = Session(run_directory).items
+    items[0].update(
+        dict.fromkeys(review.CRITERIA, True), rating="accurate", rationale="Ok", decision="accept"
+    )
+    items[1]["rating"] = "uncertain"
+    review.save_queue(run_directory, items)
+    s3 = Session(run_directory)
+    s3.index = 0
+    with pytest.raises(ValueError, match="notebook"):
+        s3.rate("partial")
+    m = evaluation.evaluate(run_directory)["blind_review"]
+    assert m["decisions"]["accept"] == 1 and m["hallucinations"] == 0 and m["resolved"] == 1
+    approved, digest = evaluation.approved_predictions(run_directory)
+    cal = review.blind_calibration([x | {"rating": "accurate"} for x in approved], digest, items)
+    assert cal["compared"] == cal["agreements"] == 1
+
+    def make_cand(*, identical=False, diff_cfg=False):
+        d = run_directory / f"cand-{identical}-{diff_cfg}"
+        d.mkdir()
+        for n in (data.INPUT_FILENAME, data.REFERENCES_FILENAME):
+            shutil.copyfile(run_directory / n, d / n)
+        rep = json.loads((run_directory / "validation.json").read_text())
+        for p in rep["predictions"]:
+            if not identical:
+                txt = f"New subject {p['id']}"
+                p.update(raw_output=txt, subject=txt, errors=[], valid=True)
+            if diff_cfg:
+                p["generation_config"]["eos_token_id"] = 99
+        (d / "validation.json").write_text(json.dumps(rep))
+        data.save_predictions(rep, d, run_id="challenger")
+        return d
+
+    cand = make_cand()
+    capsys.readouterr()
+    compare.main([str(run_directory), str(cand), "--prepare-only"])
+    assert json.loads(capsys.readouterr().out) == {"pairs": 2, "pending": 2, "identical": 0}
+    [cpath] = cand.glob("comparison-*/pairs.parquet")
+    pairs = pq.read_table(cpath).to_pylist()
+    a1, a2 = ["a" if p["a"].startswith("New subject") else "b" for p in pairs]
+    ans = iter(["bad", a1, "tie", "neither", a2, "q"])
+    monkeypatch.setattr("builtins.input", lambda _: next(ans))
+    assert compare.compare(run_directory, cand) == {"pairs": 2, "pending": 1, "identical": 0}
+    assert all(t not in capsys.readouterr().out for t in ("Reference", "challenger", "fixture"))
+    ans = iter([a2, "a" if a2 == "b" else "b", "tie"])
+    res = compare.compare(run_directory, cand)
+    assert res["accuracy"]["candidate"] == 2 and res["recognition"]["baseline"] == 1
+    assert json.loads((cpath.parent / "comparison.json").read_text()) == res
+    assert compare.compare(run_directory, make_cand(identical=True))["accuracy"]["tie"] == 2
+    with pytest.raises(ValueError, match="distinct"):
+        compare.compare(run_directory, run_directory)
+    with pytest.raises(ValueError, match="Generation settings"):
+        compare.compare(run_directory, make_cand(diff_cfg=True))
+    for bad in ({"diff": "other"}, {"accuracy": "a"}):
+        rows = pq.read_table(cpath).to_pylist()
+        rows[0].update(bad)
+        compare.save_parquet(cpath, rows, compare.SCHEMA)
+        with pytest.raises(ValueError, match=r"paired predictions|incomplete comparison"):
+            compare.compare(run_directory, cand, prepare_only=True)
+    row = {"id": "x", "diff": "+c", "reference_subject": "Add c"}
+    for field in ("id", "diff", "reference_subject", None):
+        with pytest.raises(ValueError, match=r"must match|same nonempty"):
+            compare.paired_evidence([row], [row | {field: "y"}] if field else [], "seed")

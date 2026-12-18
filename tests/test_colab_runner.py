@@ -270,7 +270,7 @@ def test_unverified_or_excessive_colab_rate_stops_before_upload(cloud, rate):
     assert not cloud.upload and cloud.active == {"unrelated": "T4"}
 
 
-def test_colab_high_ram_still_enforces_rate_before_upload(cloud, tmp_path):
+def test_colab_high_ram_and_missing_session_after_503(cloud, tmp_path):
     cloud.rate = "16.00"
     assert (
         invoke("--check", "model", "--gpu", "A100", "--high-mem", "--max-hourly-units", "15") == 1
@@ -279,23 +279,23 @@ def test_colab_high_ram_still_enforces_rate_before_upload(cloud, tmp_path):
     assert not cloud.upload and cloud.active == {"unrelated": "T4"}
     with pytest.raises(SystemExit):
         runner.main(["--provider", "vast", "--high-mem"])
+    cloud.rate = "1.00"
+    for orphan in (False, True):
+        before = set((tmp_path / "runs").glob("*/run.json"))
+        cloud.active, cloud.failure = ({"?": "A100"} if orphan else {}), "unavailable"
+        assert invoke("--check", "model", "--gpu", "A100") == 1
+        [st] = set((tmp_path / "runs").glob("*/run.json")) - before
+        data = json.loads(st.read_text())
+        assert data["outcome"] == "failed" and data["cleanup"] == (
+            "failed" if orphan else "complete"
+        )
+        assert not cloud.upload
 
 
 @pytest.mark.parametrize("gpu", ["invalid", "H100"])
 def test_definitive_allocation_rejection_does_not_leave_pending_cleanup(tmp_path, cloud, gpu):
     assert invoke("--check", "model", "--gpu", gpu) == 1
     assert saved_run(tmp_path)["cleanup"] == "not-needed"
-    assert not cloud.upload
-
-
-@pytest.mark.parametrize("orphan", [False, True])
-def test_missing_session_after_503_requires_confirmed_empty_server(tmp_path, cloud, orphan):
-    cloud.active = {"?": "A100"} if orphan else {}
-    cloud.failure = "unavailable"
-    assert invoke("--check", "model", "--gpu", "A100") == 1
-    state = saved_run(tmp_path)
-    assert state["outcome"] == "failed"
-    assert state["cleanup"] == ("failed" if orphan else "complete")
     assert not cloud.upload
 
 

@@ -35,16 +35,13 @@ class Transfer:
         )
 
     def result_links(self, bucket: str, seconds: int, refresh: bool) -> dict:
-        links = {
-            "result_url": self.client.generate_presigned_url(
-                "put_object",
-                Params={"Bucket": bucket, "Key": "result.json", "ContentType": "application/json"},
-                ExpiresIn=seconds,
-            ),
-        }
+        p = {"Bucket": bucket, "Key": "result.json", "ContentType": "application/json"}
+        url = self.client.generate_presigned_url("put_object", Params=p, ExpiresIn=seconds)
+        links = {"result_url": url}
         if refresh:
+            lp = {"Bucket": bucket, "Key": "links.json"}
             links["refresh_url"] = self.client.generate_presigned_url(
-                "get_object", Params={"Bucket": bucket, "Key": "links.json"}, ExpiresIn=seconds
+                "get_object", Params=lp, ExpiresIn=seconds
             )
             self.client.put_object(Bucket=bucket, Key="links.json", Body=json.dumps(links).encode())
         return links
@@ -52,11 +49,8 @@ class Transfer:
     def prepare(
         self, bucket: str, sample: Path | None, run_id: str, seconds: int, *, check: str = "cuda"
     ) -> dict:
-        run_config = {
-            "run_id": run_id,
-            "hold_seconds": seconds,
-            **self.result_links(bucket, seconds, check == "judge"),
-        }
+        links = self.result_links(bucket, seconds, check == "judge")
+        run_config = {"run_id": run_id, "hold_seconds": seconds, **links}
         if sample is not None:
             data = sample.read_bytes()
             self.client.put_object(Bucket=bucket, Key=sample.name, Body=data)

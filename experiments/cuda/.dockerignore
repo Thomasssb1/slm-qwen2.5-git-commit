@@ -12,5 +12,4 @@
 !validation_data.py
 !validation_inference.py
 !judging.py
-!judge_inference.py
 !review.py

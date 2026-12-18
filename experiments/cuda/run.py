@@ -40,19 +40,9 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         help="Prepared Parquet input; defaults to validation.parquet for validation, else train.parquet.",
     )
-    parser.add_argument(
-        "--validation-run", type=Path, help="Saved validation run directory for --check judge."
-    )
-    parser.add_argument(
-        "--reuse-analysis",
-        type=Path,
-        help="Use a matching completed first pass from a Colab judge JSON file.",
-    )
-    parser.add_argument(
-        "--judge-model",
-        choices=tuple(MODELS),
-        help="Pinned judge (default 8b). Select 8b-thinking or 14b-thinking for native reasoning.",
-    )
+    parser.add_argument("--validation-run", type=Path, help="Validation run dir for --check judge.")
+    parser.add_argument("--reuse-analysis", type=Path, help="Colab judge JSON to reuse stage 1.")
+    parser.add_argument("--judge-model", choices=tuple(MODELS), help="Pinned judge (default 8b).")
     parser.add_argument(
         "--reviewed-validation",
         type=Path,
@@ -132,10 +122,8 @@ def dispatch(parser: argparse.ArgumentParser, arguments: argparse.Namespace) -> 
     if arguments.check == "judge":
         if not arguments.validation_run or arguments.dataset is not None:
             parser.error("Use --validation-run instead of --dataset with --check judge.")
-        if (
-            arguments.judge_model in {"14b", "14b-thinking", *MODEL_CLASSES}
-            and not arguments.gpu_names
-        ):
+        big = {"14b", "14b-thinking", *MODEL_CLASSES}
+        if arguments.judge_model in big and not arguments.gpu_names:
             parser.error("Choose an explicit --gpu with enough memory for this judge.")
     elif arguments.validation_run is not None or arguments.judge_model is not None:
         parser.error("--validation-run and --judge-model require --check judge.")

@@ -21,123 +21,105 @@ QUESTIONS = {
     "preference": "Which subject would you use?",
 }
 CHOICES = ("a", "b", "tie", "neither")
-SCHEMA = pa.schema([(key, pa.string()) for key in ("id", "diff", "a", "b", *QUESTIONS)])
+SCHEMA = pa.schema([(k, pa.string()) for k in ("id", "diff", "a", "b", *QUESTIONS)])
 
 
 def load_run(directory: Path) -> tuple[dict, list[dict], dict]:
-    report, rows, metadata = load_predictions(directory)
-    source = {
-        "run_id": metadata["run_id"],
-        "predictions_sha256": file_sha256(directory / PREDICTIONS_FILENAME),
-    }
-    return source, approved_rows(rows), report["predictions"][0]["generation_config"]
+    rep, rows, meta = load_predictions(directory)
+    sha = file_sha256(directory / PREDICTIONS_FILENAME)
+    src = {"run_id": meta["run_id"], "predictions_sha256": sha}
+    return src, approved_rows(rows), rep["predictions"][0]["generation_config"]
 
 
 def paired_evidence(left: list[dict], right: list[dict], seed: str) -> tuple[list[dict], dict]:
-    """Reproduce the same hidden assignment on resume without putting a key in the queue."""
     if not left or len(left) != len(right):
         raise ValueError("Both runs must have the same nonempty approved validation cohort.")
-    rng = random.Random(seed)
-    evidence, key = [], {}
-    for base, candidate in zip(left, right, strict=True):
-        if any(base[k] != candidate[k] for k in ("id", "diff", "reference_subject")):
+    rng, ev, key = random.Random(seed), [], {}
+    for br, cr in zip(left, right, strict=True):
+        if any(br[k] != cr[k] for k in ("id", "diff", "reference_subject")):
             raise ValueError("Approved IDs, diffs and references must match across runs.")
-        pair_id = blind_id(base, seed)
-        a, b = base["raw_output"], candidate["raw_output"]
-        swap = rng.getrandbits(1)
-        if swap:
-            a, b = b, a
-        key[pair_id] = "a" if swap else "b"
-        evidence.append({"id": pair_id, "diff": base["diff"], "a": a, "b": b})
-    return sorted(evidence, key=lambda pair: pair["id"]), key
+        pid, swap = blind_id(br, seed), rng.getrandbits(1)
+        pair = (
+            (cr["raw_output"], br["raw_output"]) if swap else (br["raw_output"], cr["raw_output"])
+        )
+        key[pid] = "a" if swap else "b"
+        ev.append({"id": pid, "diff": br["diff"], "a": pair[0], "b": pair[1]})
+    return sorted(ev, key=lambda p: p["id"]), key
 
 
 def load_queue(path: Path, evidence: list[dict]) -> list[dict]:
     if not path.exists():
-        queue = [
-            pair | dict.fromkeys(QUESTIONS, "tie" if pair["a"] == pair["b"] else None)
-            for pair in evidence
-        ]
-        save_parquet(path, queue, SCHEMA)
-        return queue
-    table = pq.read_table(path)
-    if not table.schema.equals(SCHEMA, check_metadata=True) or (
-        table.select(["id", "diff", "a", "b"]).to_pylist() != evidence
-    ):
+        q = [p | dict.fromkeys(QUESTIONS, "tie" if p["a"] == p["b"] else None) for p in evidence]
+        save_parquet(path, q, SCHEMA)
+        return q
+    tbl = pq.read_table(path)
+    same = tbl.schema.equals(SCHEMA, check_metadata=True)
+    if not same or tbl.select(["id", "diff", "a", "b"]).to_pylist() != evidence:
         raise ValueError("Comparison queue no longer matches the paired predictions.")
-    queue = table.to_pylist()
-    for row in queue:
-        votes = [row[name] for name in QUESTIONS]
-        if row["a"] == row["b"]:
-            valid = all(vote == "tie" for vote in votes)
-        else:
-            valid = all(v is None for v in votes) or all(v in CHOICES for v in votes)
-        if not valid:
+    q = tbl.to_pylist()
+    for r in q:
+        vs, eq = [r[k] for k in QUESTIONS], r["a"] == r["b"]
+        valid = all(v is None for v in vs) or all(v in CHOICES for v in vs)
+        if not (all(v == "tie" for v in vs) if eq else valid):
             raise ValueError("Invalid or incomplete comparison votes.")
-    return queue
-
-
-def review_pairs(path: Path, queue: list[dict]) -> None:
-    for pair in queue:
-        if pair["preference"] is not None:
-            continue
-        print(f"\nDiff:\n{pair['diff']}\nA: {pair['a']!r}\nB: {pair['b']!r}")
-        votes = {}
-        for name, question in QUESTIONS.items():
-            while True:
-                answer = input(f"{question} (a/b/tie/neither/q): ").lower().strip()
-                if answer == "q":
-                    return
-                if answer in CHOICES:
-                    votes[name] = answer
-                    break
-        pair.update(votes)
-        save_parquet(path, queue, SCHEMA)
+    return q
 
 
 def compare(baseline: Path, candidate: Path, *, prepare_only: bool = False) -> dict:
-    left, base_rows, base_config = load_run(baseline)
-    right, candidate_rows, candidate_config = load_run(candidate)
+    left, b_rows, b_cfg = load_run(baseline)
+    right, c_rows, c_cfg = load_run(candidate)
     if left["predictions_sha256"] == right["predictions_sha256"]:
         raise ValueError("Choose two distinct prediction artifacts.")
-    if base_config != candidate_config:
+    if b_cfg != c_cfg:
         raise ValueError("Generation settings must match across runs.")
     seed = left["predictions_sha256"] + right["predictions_sha256"]
-    evidence, key = paired_evidence(base_rows, candidate_rows, seed)
+    evidence, key = paired_evidence(b_rows, c_rows, seed)
     directory = candidate / ("comparison-" + left["predictions_sha256"][:16])
     directory.mkdir(exist_ok=True)
     path = directory / "pairs.parquet"
-    queue = load_queue(path, evidence)
+    q = load_queue(path, evidence)
     if not prepare_only:
-        review_pairs(path, queue)
-    result = {
-        "pairs": len(queue),
-        "identical": sum(row["a"] == row["b"] for row in queue),
-        "pending": sum(row["preference"] is None for row in queue),
-    }
-    if result["pending"]:
-        return result
-    result.update(baseline=left, candidate=right)
-    for name in QUESTIONS:
-        totals = Counter()
-        for pair in queue:
-            winner = pair[name]
-            if winner in ("a", "b"):
-                winner = "candidate" if winner == key[pair["id"]] else "baseline"
-            totals[winner] += 1
-        result[name] = {
-            label: totals[label] for label in ("baseline", "candidate", "tie", "neither")
-        }
-    write_json(directory / "comparison.json", result)
-    return result
+        for pair in q:
+            if pair["preference"] is not None:
+                continue
+            print(f"\nDiff:\n{pair['diff']}\nA: {pair['a']!r}\nB: {pair['b']!r}")
+            votes = {}
+            for name, prompt in QUESTIONS.items():
+                while (
+                    ans := input(f"{prompt} (a/b/tie/neither/q): ").lower().strip()
+                ) not in CHOICES:
+                    if ans == "q":
+                        break
+                else:
+                    votes[name] = ans
+                    continue
+                break
+            else:
+                pair.update(votes)
+                save_parquet(path, q, SCHEMA)
+                continue
+            break
+    ident = sum(r["a"] == r["b"] for r in q)
+    res = {"pairs": len(q), "identical": ident, "pending": sum(r["preference"] is None for r in q)}
+    if res["pending"]:
+        return res
+    res.update(baseline=left, candidate=right)
+    for k in QUESTIONS:
+        c = Counter(
+            ("candidate" if p[k] == key[p["id"]] else "baseline") if p[k] in ("a", "b") else p[k]
+            for p in q
+        )
+        res[k] = {lbl: c[lbl] for lbl in ("baseline", "candidate", "tie", "neither")}
+    write_json(directory / "comparison.json", res)
+    return res
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("baseline", type=Path)
-    parser.add_argument("candidate", type=Path)
-    parser.add_argument("--prepare-only", action="store_true", help="Skip interactive voting.")
-    print(json.dumps(compare(**vars(parser.parse_args(argv))), indent=2))
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("baseline", type=Path)
+    p.add_argument("candidate", type=Path)
+    p.add_argument("--prepare-only", action="store_true")
+    print(json.dumps(compare(**vars(p.parse_args(argv))), indent=2))
 
 
 if __name__ == "__main__":

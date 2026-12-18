@@ -25,131 +25,100 @@ CRITERIA = {
         "refactoring and production changes. A test alone does not implement or fix behavior."
     ),
 }
-QUEUE_FILENAME = "blind-review.parquet"
-DECISIONS = ("accept", "edit", "reject")
+QUEUE_FILENAME, DECISIONS = "blind-review.parquet", ("accept", "edit", "reject")
 QUEUE_SCHEMA = pa.schema(
-    [
-        ("id", pa.string()),
-        ("diff", pa.string()),
-        ("raw_output", pa.string()),
-        ("rating", pa.string()),
-        ("rationale", pa.string()),
-        *[(name, pa.bool_()) for name in CRITERIA],
-        ("decision", pa.string()),
-    ]
+    [(k, pa.string()) for k in ("id", "diff", "raw_output", "rating", "rationale")]
+    + [(k, pa.bool_()) for k in CRITERIA]
+    + [("decision", pa.string())]
 )
 
 
 def rating_from_checks(checks: dict) -> str:
-    """A false claim overrides omissions. Brevity stays independent of correctness."""
     if checks["faithfulness"] is False or checks["action_accuracy"] is False:
         return "incorrect"
-    if any(checks[name] is None for name in CRITERIA if name != "concision"):
+    if any(checks[k] is None for k in CRITERIA if k != "concision"):
         return "uncertain"
-    if not checks["coverage"] or not checks["specificity"]:
-        return "partial"
-    return "accurate"
+    return "partial" if not (checks["coverage"] and checks["specificity"]) else "accurate"
 
 
 def correctness_metrics(rows: list[dict], results: list[dict]) -> dict:
-    counts = Counter(result["rating"] for result in results)
-    correct_ids = {result["id"] for result in results if result["rating"] == "accurate"}
-    usable = sum(row["valid"] for row in rows if row["id"] in correct_ids)
-    pending = len(rows) - len(results)
-    resolved = bool(rows) and pending == 0 and counts["uncertain"] == 0
-    return {
-        "denominator": len(rows),
-        "assessed": len(results),
-        "pending": pending,
-        "ratings": {rating: counts[rating] for rating in RUBRIC},
-        "correct": len(correct_ids),
-        "usable": usable,
-        "correctness_rate": len(correct_ids) / len(rows) if resolved else None,
-        "usable_rate": usable / len(rows) if resolved else None,
-    }
+    c = Counter(r["rating"] for r in results)
+    ok = {r["id"] for r in results if r["rating"] == "accurate"}
+    u, n, p = sum(r["valid"] for r in rows if r["id"] in ok), len(rows), len(rows) - len(results)
+    done = bool(n) and p == 0 and c["uncertain"] == 0
+    a = {"denominator": n, "assessed": len(results), "pending": p}
+    b = {"ratings": {r: c[r] for r in RUBRIC}, "correct": len(ok), "usable": u}
+    return (
+        a
+        | b
+        | {
+            "correctness_rate": len(ok) / n if done else None,
+            "usable_rate": u / n if done else None,
+        }
+    )
 
 
 def criterion_metrics(results: list[dict], total: int) -> dict:
-    """Count each check independently so missing evidence never becomes a failed check."""
-    metrics = {}
-    for name in CRITERIA:
-        counts = Counter((row.get("checks") or {}).get(name) for row in results)
-        assessed = counts[True] + counts[False]
-        metrics[name] = {
-            "passed": counts[True],
-            "failed": counts[False],
-            "unknown": counts[None],
-            "pending": total - len(results),
-            "pass_rate": counts[True] / total if assessed == total and total else None,
-        }
-    return metrics
+    out = {}
+    for k in CRITERIA:
+        c = Counter((r.get("checks") or {}).get(k) for r in results)
+        r = c[True] / total if total and c[True] + c[False] == total else None
+        a = {"passed": c[True], "failed": c[False], "unknown": c[None]}
+        out[k] = a | {"pending": total - len(results), "pass_rate": r}
+    return out
 
 
 def resolved_pairs(judgments: list[dict], reviews: list[dict]) -> list[tuple[dict, dict]]:
-    by_id = {item["id"]: item for item in judgments}
+    by_id = {r["id"]: r for r in judgments}
     return [
-        (by_id[row["id"]], row)
-        for row in reviews
-        if row["id"] in by_id
-        and row["rating"] not in (None, "uncertain")
-        and by_id[row["id"]]["rating"] != "uncertain"
+        (j, r)
+        for r in reviews
+        if (j := by_id.get(r["id"]))
+        and r["rating"] not in (None, "uncertain")
+        and j["rating"] != "uncertain"
     ]
 
 
-def calibration(judgments: list[dict], reviews: list[dict]) -> dict:
-    """Compare only matched, resolved decisions from one review source at a time."""
-    pairs = resolved_pairs(judgments, reviews)
-    return agreement_metrics(pairs)
-
-
 def agreement_metrics(pairs: list[tuple[dict, dict]]) -> dict:
-    agreement = sum(j["rating"] == r["rating"] for j, r in pairs)
-    accepted = sum(j["rating"] == "accurate" for j, _ in pairs)
-    correct = sum(r["rating"] == "accurate" for _, r in pairs)
-    confirmed = sum(j["rating"] == r["rating"] == "accurate" for j, r in pairs)
-    return {
-        "compared": len(pairs),
-        "agreements": agreement,
-        "agreement_rate": agreement / len(pairs) if pairs else None,
-        "confirmed_accurate": confirmed,
-        "false_accepts": accepted - confirmed,
-        "missed_accurate": correct - confirmed,
-        "precision": confirmed / accepted if accepted else None,
-        "recall": confirmed / correct if correct else None,
-    }
+    n = len(pairs)
+    eq = sum(j["rating"] == r["rating"] for j, r in pairs)
+    acc = sum(j["rating"] == "accurate" for j, _ in pairs)
+    ok = sum(r["rating"] == "accurate" for _, r in pairs)
+    both = sum(j["rating"] == r["rating"] == "accurate" for j, r in pairs)
+    a = {"compared": n, "agreements": eq, "agreement_rate": eq / n if n else None}
+    b = {"confirmed_accurate": both, "false_accepts": acc - both, "missed_accurate": ok - both}
+    return a | b | {"precision": both / acc if acc else None, "recall": both / ok if ok else None}
 
 
-def blind_calibration(judgments: list[dict], digest: str, queue: list[dict]) -> dict:
-    blinded = [row | {"id": blind_id(row, digest)} for row in judgments]
-    result = calibration(blinded, queue)
-    result["criteria"] = {}
-    by_id = {item["id"]: item for item in queue}
-    for name in CRITERIA:
-        pairs = [
-            (row["checks"][name], by_id[row["id"]][name])
-            for row in blinded
-            if (row.get("checks") or {}).get(name) is not None
-            and by_id[row["id"]][name] is not None
-        ]
-        agreed = sum(left == right for left, right in pairs)
-        result["criteria"][name] = {
-            "compared": len(pairs),
-            "agreements": agreed,
-            "agreement_rate": agreed / len(pairs) if pairs else None,
-        }
-    return result
+def calibration(judgments: list[dict], reviews: list[dict]) -> dict:
+    return agreement_metrics(resolved_pairs(judgments, reviews))
 
 
 def blind_id(row: dict, digest: str) -> str:
-    """Bind each opaque ID and the presentation order to the exact prediction file."""
     return hashlib.sha256(f"{digest}:{row['id']}".encode()).hexdigest()
 
 
+def blind_calibration(judgments: list[dict], digest: str, queue: list[dict]) -> dict:
+    blinded, by_id, crit = (
+        [r | {"id": blind_id(r, digest)} for r in judgments],
+        {r["id"]: r for r in queue},
+        {},
+    )
+    for k in CRITERIA:
+        ps = [
+            (r["checks"][k], by_id[r["id"]][k])
+            for r in blinded
+            if (r.get("checks") or {}).get(k) is not None and by_id[r["id"]][k] is not None
+        ]
+        eq, n = sum(a == b for a, b in ps), len(ps)
+        crit[k] = {"compared": n, "agreements": eq, "agreement_rate": eq / n if n else None}
+    return calibration(blinded, queue) | {"criteria": crit}
+
+
 def save_parquet(path: Path, queue: list[dict], schema: pa.Schema) -> None:
-    """Keep the last complete set of votes if saving is interrupted."""
-    temporary = path.with_suffix(".tmp")
-    pq.write_table(pa.Table.from_pylist(queue, schema=schema), temporary, compression="zstd")
-    temporary.replace(path)
+    tmp = path.with_suffix(".tmp")
+    pq.write_table(pa.Table.from_pylist(queue, schema=schema), tmp, compression="zstd")
+    tmp.replace(path)
 
 
 def save_queue(directory: Path, queue: list[dict]) -> None:
@@ -157,55 +126,50 @@ def save_queue(directory: Path, queue: list[dict]) -> None:
 
 
 def rating_only(row: dict) -> bool:
-    return all(row[name] is None for name in ("rationale", *CRITERIA, "decision"))
+    return all(row[k] is None for k in ("rationale", *CRITERIA, "decision"))
 
 
 def _valid_decision(row: dict) -> bool:
-    rating = row["rating"]
+    r = row["rating"]
     if rating_only(row):
-        return rating is None or rating in RUBRIC
-    if rating not in RUBRIC or not (row["rationale"] or "").strip():
+        return r is None or r in RUBRIC
+    if r not in RUBRIC or not (row["rationale"] or "").strip():
         return False
-    if rating == "uncertain":
-        return all(row[name] is None for name in (*CRITERIA, "decision"))
-    return row["decision"] in DECISIONS and all(row[name] is not None for name in CRITERIA)
+    if r == "uncertain":
+        return all(row[k] is None for k in (*CRITERIA, "decision"))
+    return row["decision"] in DECISIONS and all(row[k] is not None for k in CRITERIA)
 
 
 def review_queue(directory: Path, approved: list[dict], digest: str) -> list[dict]:
-    """Keep only blinded evidence and decisions. Never replace an incompatible queue."""
     if not approved:
         raise ValueError("This run has no approved validation references to review.")
-    evidence = sorted(
+    ev = sorted(
         (
-            {"id": blind_id(row, digest), "diff": row["diff"], "raw_output": row["raw_output"]}
-            for row in approved
+            {"id": blind_id(r, digest), "diff": r["diff"], "raw_output": r["raw_output"]}
+            for r in approved
         ),
-        key=lambda row: row["id"],
+        key=lambda r: r["id"],
     )
     path = directory / QUEUE_FILENAME
     if not path.exists():
-        save_queue(directory, evidence)
-    table = pq.read_table(path)
-    if not table.schema.equals(QUEUE_SCHEMA, check_metadata=True) or (
-        table.select(["id", "diff", "raw_output"]).to_pylist() != evidence
-    ):
+        save_queue(directory, ev)
+    tbl = pq.read_table(path)
+    same = tbl.schema.equals(QUEUE_SCHEMA, check_metadata=True)
+    if not same or tbl.select(["id", "diff", "raw_output"]).to_pylist() != ev:
         raise ValueError("Blind review queue must match the exact predictions and approved cohort.")
-    queue = table.to_pylist()
-    if not all(_valid_decision(row) for row in queue):
+    queue = tbl.to_pylist()
+    if not all(_valid_decision(r) for r in queue):
         raise ValueError("Invalid blind review rating, rationale, quality flags or decision.")
     return queue
 
 
 def blind_metrics(approved: list[dict], digest: str, queue: list[dict]) -> dict:
-    rows = [{"id": blind_id(row, digest), "valid": row["valid"]} for row in approved]
-    reviewed = [row for row in queue if row["rating"] is not None]
-    resolved = [row for row in reviewed if row["rating"] != "uncertain"]
-    detailed = [row for row in resolved if not rating_only(row)]
-    decisions = Counter(row["decision"] for row in detailed)
-    assessments = [{"checks": item} for item in reviewed]
-    return correctness_metrics(rows, reviewed) | {
-        "resolved": len(resolved),
-        "criteria": criterion_metrics(assessments, len(approved)),
-        "hallucinations": sum(not row["faithfulness"] for row in detailed) if detailed else None,
-        "decisions": {name: decisions[name] for name in DECISIONS},
-    }
+    rows = [{"id": blind_id(r, digest), "valid": r["valid"]} for r in approved]
+    rev = [r for r in queue if r["rating"] is not None]
+    res = [r for r in rev if r["rating"] != "uncertain"]
+    det = [r for r in res if not rating_only(r)]
+    dec = Counter(r["decision"] for r in det)
+    crit = criterion_metrics([{"checks": r} for r in rev], len(approved))
+    hal = sum(not r["faithfulness"] for r in det) if det else None
+    ex = {"resolved": len(res), "criteria": crit, "hallucinations": hal}
+    return correctness_metrics(rows, rev) | ex | {"decisions": {d: dec[d] for d in DECISIONS}}

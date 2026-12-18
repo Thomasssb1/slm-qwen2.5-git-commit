@@ -432,18 +432,14 @@ def saved_run(tmp_path):
     return json.loads(next((tmp_path / "runs").glob("*/run.json")).read_text())
 
 
-def test_vast_persists_offer_limits_for_terraform(tmp_path, training_file, monkeypatch):
+def test_vast_offer_limits_persisted_and_validated(tmp_path, training_file, monkeypatch):
     limits = {"gpu_ram_mb": 75000, "disk_gb": 105, "max_usd_per_gb": 0.004}
     monkeypatch.setenv("TF_VAR_offer_limits", json.dumps(limits))
     launch, _ = invoke_fake(tmp_path, training_file)
-    directory = launch().parent
-    variables = json.loads((directory / "terraform/run.auto.tfvars.json").read_text())
-    assert variables["offer_limits"] == limits
-
-
-def test_vast_rejects_invalid_offer_limits_before_launch(tmp_path, training_file, monkeypatch):
+    d = launch().parent
+    assert json.loads((d / "terraform/run.auto.tfvars.json").read_text())["offer_limits"] == limits
     monkeypatch.setenv("TF_VAR_offer_limits", "null")
-    launch, cloud = invoke_fake(tmp_path, training_file)
+    launch, cloud = invoke_fake(tmp_path / "bad", training_file)
     with pytest.raises(ValueError, match="JSON object"):
         launch()
     assert not cloud["rentals"]

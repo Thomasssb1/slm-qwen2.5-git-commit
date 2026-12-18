@@ -31,7 +31,7 @@ CHECKS = {
         "dataset": "validation.parquet",
     },
     "judge": {
-        "script": "judge_inference.py",
+        "script": "judging.py",
         "report": "judge-worker.json",
         "timeout": 3600,
         "dataset": "judge-input.parquet",
@@ -83,21 +83,20 @@ def execute(
 
 
 def refresh_links(config: dict) -> None:
-    """Only renew signatures for the two original objects in the run's private bucket."""
     if not config.get("refresh_url"):
         return
     try:
-        with urllib.request.urlopen(config["refresh_url"], timeout=10) as response:
-            links = json.loads(response.read(65536))
+        with urllib.request.urlopen(config["refresh_url"], timeout=10) as resp:
+            links = json.loads(resp.read(65536))
         keys = ("refresh_url", "result_url")
-        if isinstance(links, dict) and all(
-            isinstance(links.get(key), str)
-            and links[key].partition("?")[0] == config[key].partition("?")[0]
-            for key in keys
-        ):
-            config.update({key: links[key] for key in keys})
+        ok = isinstance(links, dict) and all(
+            isinstance(links.get(k), str)
+            and links[k].partition("?")[0] == config[k].partition("?")[0]
+            for k in keys
+        )
+        if ok:
+            config.update({k: links[k] for k in keys})
     except (OSError, ValueError):
-        # A transient read failure does not invalidate the last working links.
         print("Could not refresh result links.", flush=True)
 
 

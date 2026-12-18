@@ -87,21 +87,16 @@ def prepare_run(
             raise ValueError("Choose a pinned judge model.")
         approved, digest = approved_predictions(dataset)
         sample = directory / CHECKS[check]["dataset"]
-        table = pa.table(
-            {key: [row[key] for row in approved] for key in ("id", "diff", "raw_output")}
-        )
+        tbl = pa.table({k: [r[k] for r in approved] for k in ("id", "diff", "raw_output")})
         if reuse_analysis is not None:
-            analyses, state["analysis_source"] = reusable_analyses(
+            ans, state["analysis_source"] = reusable_analyses(
                 reuse_analysis, approved, digest, judge_model
             )
-            table = table.append_column("analysis", pa.array(analyses))
-        table = table.replace_schema_metadata({b"judge_model": judge_model.encode()})
-        pq.write_table(table, sample, compression="zstd")
-        state["dataset"] = {
-            "judge_model": judge_model,
-            "predictions_sha256": digest,
-            "input_sha256": file_sha256(sample),
-        }
+            tbl = tbl.append_column("analysis", pa.array(ans))
+        tbl = tbl.replace_schema_metadata({b"judge_model": judge_model.encode()})
+        pq.write_table(tbl, sample, compression="zstd")
+        ds = {"judge_model": judge_model, "predictions_sha256": digest}
+        state["dataset"] = ds | {"input_sha256": file_sha256(sample)}
         write_json(directory / "run.json", state)
     return directory, state, sample
 
@@ -146,48 +141,45 @@ def collect_result(body: BinaryIO, directory: Path, run_id: str, check: str) -> 
 
 
 def collect_judgments(directory: Path, report: dict) -> Path:
-    """Bind the worker's raw evidence to the original private prediction artifact locally."""
-    sample = directory / CHECKS["judge"]["dataset"]
-    state = read_state(directory)
-    source = state["dataset"]
-    size = source["judge_model"]
-    contract = report.get("contract")
-    if (
-        report.get("input_sha256") != source["input_sha256"]
-        or file_sha256(sample) != source["input_sha256"]
-        or not isinstance(contract, dict)
-        or not isinstance(report.get("results"), list)
-        or any(not isinstance(row, dict) for row in report["results"])
-        or not isinstance(contract.get("generation_config"), dict)
-        or any(
-            contract["generation_config"].get(k) != v for k, v in generation_settings(size).items()
-        )
-        or any(contract.get(key) != value for key, value in protocol(size).items())
-        or contract.get("enable_thinking", False) != protocol(size).get("enable_thinking", False)
-        or contract.get("model_id") != report["model_id"]
-        or contract.get("model_revision") != report["model_revision"]
-        or contract.get("transformers") != report["transformers_version"]
-        or contract.get("dtype") != report["parameter_dtype"]
-        or contract.get("gpu") != report["cuda_device_name"]
-        or contract.get("torch") != report["torch_version"]
-        or not re.fullmatch(r"[a-f0-9]{64}", str(contract.get("chat_template_sha256")))
-    ):
+    sample, state = directory / CHECKS["judge"]["dataset"], read_state(directory)
+    src, c = state["dataset"], report.get("contract")
+    size, res = src["judge_model"], report.get("results")
+    pairs = (
+        ("model_id", "model_id"),
+        ("model_revision", "model_revision"),
+        ("transformers", "transformers_version"),
+        ("dtype", "parameter_dtype"),
+        ("gpu", "cuda_device_name"),
+        ("torch", "torch_version"),
+    )
+    bad = (
+        report.get("input_sha256") != src["input_sha256"]
+        or file_sha256(sample) != src["input_sha256"]
+        or not isinstance(c, dict)
+        or not isinstance(res, list)
+        or any(not isinstance(r, dict) for r in res)
+        or not isinstance(c.get("generation_config"), dict)
+        or any(c["generation_config"].get(k) != v for k, v in generation_settings(size).items())
+        or any(c.get(k) != v for k, v in protocol(size).items())
+        or c.get("enable_thinking", False) != protocol(size).get("enable_thinking", False)
+        or any(c.get(ck) != report[rk] for ck, rk in pairs)
+        or not re.fullmatch(r"[a-f0-9]{64}", str(c.get("chat_template_sha256")))
+    )
+    if bad:
         raise RunError("Judge inputs, model or protocol differ from the requested run.")
-    rows = pq.read_table(sample, columns=["id"]).to_pylist()
-    digest = source["predictions_sha256"]
+    rows, digest = pq.read_table(sample, columns=["id"]).to_pylist(), src["predictions_sha256"]
     if "analysis_source" in state:
-        analyses = pq.read_table(sample, columns=["analysis"])["analysis"].to_pylist()
-        if [r.get("analysis") for r in report["results"]] != [json.loads(a) for a in analyses]:
+        ans = pq.read_table(sample, columns=["analysis"])["analysis"].to_pylist()
+        if [r.get("analysis") for r in res] != [json.loads(a) for a in ans]:
             raise RunError("Returned analysis differs from the selected first pass.")
-        contract = contract | {"analysis_source": state["analysis_source"]}
-    document = new_judgments(rows, digest, contract)
-    document["results"] = report["results"]
+        c = c | {"analysis_source": state["analysis_source"]}
+    doc = new_judgments(rows, digest, c) | {"results": res}
     try:
-        validate_judgments(document, rows, digest, complete=True)
+        validate_judgments(doc, rows, digest, complete=True)
     except (KeyError, AttributeError, TypeError, ValueError) as error:
         raise RunError("Invalid or incomplete judge results.") from error
     path = directory / "two-stage-judge.json"
-    write_json(path, document)
+    write_json(path, doc)
     return path
 
 
